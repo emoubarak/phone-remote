@@ -1,0 +1,2165 @@
+#!/usr/bin/env python3
+"""phone-remote: control Android phones from a browser, over USB or Wi-Fi from this computer.
+
+The scrcpy server runs on the phone (pushed with adb). The H.264 stream is forwarded as is to the browser over a
+WebSocket and decoded there (WebCodecs). Pointer input (mouse or touch screen) is sent live: press, drag, release,
+multi-touch, wheel, keyboard, clipboard.
+
+Several phones: the page lists the paired ones (menu at the top) and adds a new one with the wireless debugging
+pairing code. The list and the selected phone are kept in ~/.config/phone-remote/phones.json.
+
+The phone is only used while a page is open: the session stops `--linger` seconds after the last visitor leaves.
+
+Usage:
+  phone-remote                      # server in the foreground (port 8460, localhost only)
+  phone-remote install              # systemd user service, plus tailnet access when Tailscale is installed
+  phone-remote status               # connection state
+  phone-remote pair 123456 [--wifi IP:PORT]   # pair a phone (code and address shown under the code)
+  phone-remote --wifi 192.0.2.34          # explicit address (default: known phones)
+
+Video is only decoded in a secure context: http://127.0.0.1:8460 on this computer, or HTTPS from elsewhere
+(Tailscale serve, or a reverse proxy announced with --public-url / PHONE_REMOTE_URL).
+
+Requirements: adb (android-tools), python3-websockets.
+"""
+
+import argparse
+import base64
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Response
+from websockets.sync.server import serve
+
+SCRCPY_VERSION = "5.0.1"
+SERVER_JAR_URL = (
+    "https://github.com/Genymobile/scrcpy/releases/download/"
+    f"v{SCRCPY_VERSION}/scrcpy-server-v{SCRCPY_VERSION}"
+)
+CACHE_DIR = os.path.expanduser("~/.local/share/phone-remote")
+JAR_PATH = os.path.join(CACHE_DIR, f"scrcpy-server-v{SCRCPY_VERSION}.jar")
+DEVICE_JAR = "/data/local/tmp/phone-remote-scrcpy.jar"
+
+# scrcpy control messages (app/src/control_msg.h, v5.0.1), big-endian
+C_KEY, C_TEXT, C_TOUCH, C_SCROLL, C_BACK_ON = 0, 1, 2, 3, 4
+C_NOTIF, C_SETTINGS, C_COLLAPSE, C_GET_CLIP, C_SET_CLIP = 5, 6, 7, 8, 9
+C_DISPLAY_POWER, C_ROTATE, C_RESET_VIDEO = 10, 11, 17
+TEXT_MAX = 300  # SC_CONTROL_MSG_INJECT_TEXT_MAX_LENGTH
+
+# Video packet header
+F_SESSION = 1 << 63
+F_CONFIG = 1 << 62
+F_KEY = 1 << 61
+PTS_MASK = F_KEY - 1
+
+# Android keys (KeyEvent.KEYCODE_*)
+KEYS = {"home": 3, "back": 4, "recents": 187, "volup": 24, "voldown": 25, "power": 26}
+KEYCODE_WAKEUP = 224
+
+
+def log(msg):
+    print(f"[phone-remote] {msg}", flush=True)
+
+
+def adb(serial, *args, timeout=20):
+    cmd = ["adb"] + (["-s", serial] if serial else []) + list(args)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+
+
+WIFI_PORT = 5555
+CONFIG_DIR = os.path.expanduser("~/.config/phone-remote")
+PHONES_FILE = os.path.join(CONFIG_DIR, "phones.json")
+REG_LOCK = threading.Lock()
+_IDENTITY = {}  # adb connection -> (hardware serial number, name)
+_UNREADABLE = {}  # adb connection -> time until which its identity is not read again (dead connection)
+PROBE_TIMEOUT = 3
+
+
+def load_registry():
+    """{"selected": serial number or null, "phones": {serial number: {"name", "addrs"}}}"""
+    try:
+        with open(PHONES_FILE) as f:
+            reg = json.load(f)
+    except (OSError, ValueError):
+        reg = {}
+    reg.setdefault("phones", {})
+    reg.setdefault("selected", None)
+    return reg
+
+
+def save_registry(reg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = PHONES_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PHONES_FILE)
+
+
+def ready_transports():
+    out = adb(None, "devices").stdout.decode()
+    return [line.split()[0] for line in out.splitlines()[1:] if line.endswith("\tdevice")]
+
+
+def is_wireless(t):
+    """Wireless debugging: mDNS name "adb-<serial>-xxxx" (the "._adb-tls-connect._tcp" suffix can be missing for a
+    moment, mostly after a phone restart) or IP:port joined with adb connect."""
+    return ":" in t or t.startswith("adb-")
+
+
+def transport_rank(t):
+    """Cable first, then Wi-Fi by address (local before Tailscale), the wireless debugging mDNS name last."""
+    return (is_wireless(t), ":" not in t, t.startswith("100."))
+
+
+def answers(transport, timeout=PROBE_TIMEOUT):
+    """adb keeps a dead connection listed as "device" (phone left the network): only a command shows it."""
+    try:
+        return adb(transport, "shell", "true", timeout=timeout).returncode == 0
+    except Exception:
+        return False
+
+
+def first_live(transports):
+    """First connection that answers, in preference order, without waiting for the later ones; None if all are dead."""
+    pool = ThreadPoolExecutor(max(1, len(transports)))
+    try:
+        for t, ok in zip(transports, pool.map(answers, transports)):
+            if ok:
+                return t
+        return None
+    finally:
+        pool.shutdown(wait=False)
+
+
+def phone_identity(transport):
+    if transport not in _IDENTITY:
+        out = adb(transport, "shell", "getprop ro.serialno; getprop ro.product.marketname; "
+                  "getprop ro.product.model", timeout=PROBE_TIMEOUT).stdout.decode().splitlines()
+        hw = out[0].strip() if out else ""
+        if not hw and transport and ":" not in transport and not transport.startswith("adb-") and "._adb" not in transport:
+            hw = transport if out else ""  # USB device without ro.serialno: its connection name is already stable
+        if not hw or "._adb" in hw:
+            # failed read (connection not ready yet): neither cached nor added to the list, otherwise the same phone
+            # would show up a second time under the name of its connection
+            raise RuntimeError(f"{transport}: unreadable serial number")
+        name = next((line.strip() for line in out[1:] if line.strip()), "") or "Phone"
+        _IDENTITY[transport] = (hw, name)
+    return _IDENTITY[transport]
+
+
+def is_alias(hw, reg):
+    """Entry left by an old failed read: the mDNS name of a phone already in the list ("adb-<serial>-xxxx"),
+    with no address of its own."""
+    p = reg["phones"].get(hw, {})
+    return hw.startswith("adb-") and not p.get("addrs") and any(
+        hw.startswith(f"adb-{other}-") for other in reg["phones"] if other != hw)
+
+
+def online_phones():
+    """{hardware serial number: {"name", "transports"}}: one phone can have several connections."""
+    phones = {}
+    def identity(t):
+        if t not in _IDENTITY and _UNREADABLE.get(t, 0) > time.monotonic():
+            return None
+        try:
+            return phone_identity(t)
+        except Exception:
+            _UNREADABLE[t] = time.monotonic() + 60
+            return None
+
+    ready = ready_transports()
+    with ThreadPoolExecutor(max(1, len(ready))) as pool:
+        found = list(zip(ready, pool.map(identity, ready)))
+    for t, ident in found:
+        if not ident:
+            continue
+        hw, name = ident
+        phones.setdefault(hw, {"name": name, "transports": []})["transports"].append(t)
+    for p in phones.values():
+        p["transports"].sort(key=transport_rank)
+    return phones
+
+
+def remember(hw, name, transport=None):
+    """Adds the phone to the list (and its stable network address, IP:5555)."""
+    with REG_LOCK:
+        reg = load_registry()
+        p = reg["phones"].setdefault(hw, {"name": name, "addrs": []})
+        addrs = p.setdefault("addrs", [])
+        if transport and is_wireless(transport) and ":" in transport:
+            addr = f"{transport.rsplit(':', 1)[0]}:{WIFI_PORT}"
+            if addr not in addrs:
+                addrs.append(addr)
+        save_registry(reg)
+
+
+def sync_registry(phones):
+    reg = load_registry()
+    aliases = [hw for hw in reg["phones"] if is_alias(hw, reg)]
+    if aliases:
+        with REG_LOCK:
+            reg = load_registry()
+            for hw in aliases:
+                reg["phones"].pop(hw, None)
+                if reg.get("selected") == hw:
+                    reg["selected"] = None
+            save_registry(reg)
+        log(f"duplicate removed from the list: {', '.join(aliases)}")
+    for hw, p in phones.items():
+        known = reg["phones"].get(hw)
+        wifi = [t for t in p["transports"] if is_wireless(t) and ":" in t]
+        if not known or any(f"{t.rsplit(':', 1)[0]}:{WIFI_PORT}" not in known.get("addrs", []) for t in wifi):
+            for t in wifi or [None]:
+                remember(hw, p["name"], t)
+    return load_registry()
+
+
+def tailnet_phones(online=True):
+    """Tailnet addresses of this account's Android phones (tailscale status), online (offline if online=False).
+    An offline device would make adb connect wait its whole timeout for nothing (6 s per device). Empty without
+    Tailscale."""
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=8).stdout
+        st = json.loads(out)
+        me, peers = st["Self"].get("UserID"), st.get("Peer", {}).values()
+    except Exception:
+        return []
+    # devices shared by another account are left out: no adb to reach there
+    return [ip for p in peers if str(p.get("OS", "")).lower() == "android" and bool(p.get("Online")) == online
+            and p.get("UserID") == me
+            for ip in p.get("TailscaleIPs", []) if "." in ip]
+
+
+def mdns_services(kind="_adb-tls-connect._tcp"):
+    """adb services announced on the local Wi-Fi (Android 11+ wireless debugging, variable port).
+    The firewall must let mDNS through (firewalld: service mdns)."""
+    try:
+        out = adb(None, "mdns", "services", timeout=8).stdout.decode()
+    except Exception:
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1].rstrip(".") == kind and ":" in parts[2]:
+            found.append(parts[2])
+    return found
+
+
+def wifi_targets(args):
+    if args is not None and getattr(args, "wifi", None):
+        return [w if ":" in w else f"{w}:{WIFI_PORT}" for w in args.wifi.split(",")]
+    # Tailscale addresses on port 5555 first (work from anywhere), then wireless debugging seen over mDNS
+    targets = [f"{ip}:{WIFI_PORT}" for ip in tailnet_phones()]
+    offline = set(tailnet_phones(online=False))
+    for p in load_registry()["phones"].values():
+        targets += [a for a in p.get("addrs", []) if a not in targets and a.rsplit(":", 1)[0] not in offline]
+    targets += [t for t in mdns_services() + mdns_services("_adb._tcp") if t not in targets]
+    return targets
+
+
+def adb_connect_wifi(args):
+    """Tries adb connect on known phones (tailnet, saved addresses, mDNS); True if one answers."""
+    ready = set(ready_transports())
+    targets = [t for t in wifi_targets(args) if t not in ready]
+
+    def connect(target):
+        try:
+            return b"connected to" in adb(None, "connect", target, timeout=6).stdout
+        except Exception:
+            return False
+    if not targets:
+        return False
+    # in parallel: a phone that is off does not delay the others
+    with ThreadPoolExecutor(len(targets)) as pool:
+        return any(list(pool.map(connect, targets)))
+
+
+def pair_phone(code, pair_addr=None, connect_addr=None, name=None):
+    """Pairs and connects a phone in wireless debugging. Returns (ok, message, ask for the address?)."""
+    host = None
+    if code:
+        targets = [pair_addr] if pair_addr else mdns_services("_adb-tls-pairing._tcp")
+        if not targets:
+            return False, ("No phone waiting to pair: open \"Pair device with pairing code\" and also enter the "
+                           "IP address and port shown under the code."), False
+        out = ""
+        for target in targets:
+            r = adb(None, "pair", target, code, timeout=20)
+            out = (r.stdout + r.stderr).decode().strip()
+            if "Successfully paired" in out:
+                host = target.rsplit(":", 1)[0]
+                break
+        else:
+            return False, f"Pairing refused ({out or 'no answer'}): code expired or mistyped?", False
+        time.sleep(2)
+    elif connect_addr:
+        host = connect_addr.rsplit(":", 1)[0]
+    else:
+        return False, "Pairing code missing.", False
+    if connect_addr:
+        adb(None, "connect", connect_addr, timeout=8)
+    for svc in mdns_services():
+        if svc.startswith(host + ":"):
+            adb(None, "connect", svc, timeout=8)
+    transport = next((t for t in ready_transports() if t.startswith(host + ":")), None)
+    if not transport:
+        return False, ("Paired. Now enter the \"IP address & port\" shown at the top of the Wireless debugging "
+                       "screen, then confirm."), True
+    arm_wifi(transport)
+    stable = f"{host}:{WIFI_PORT}"
+    adb(None, "connect", stable, timeout=8)
+    use = stable if stable in ready_transports() else transport
+    for attempt in range(3):  # brand new connection: getprop can fail once or twice
+        try:
+            hw, model = phone_identity(use)
+            break
+        except RuntimeError:
+            if attempt == 2:
+                return False, "Paired, but the phone isn't responding yet: try again in a few seconds.", False
+            time.sleep(1)
+    remember(hw, name or model, use)
+    if name:
+        with REG_LOCK:
+            reg = load_registry()
+            reg["phones"][hw]["name"] = name
+            save_registry(reg)
+    return True, f"{name or model} added.", False
+
+
+def pair(args):
+    """Command line: on the phone, Developer options > Wireless debugging > Pair device with pairing code, then
+    `phone-remote pair <code> [--wifi IP:PORT shown under the code]`."""
+    if not args.code:
+        sys.exit("usage: phone-remote pair <6-digit code> [--wifi IP:PORT shown under the code]")
+    ok, msg, _ = pair_phone(args.code, args.wifi)
+    print(msg)
+    if not ok:
+        sys.exit(1)
+
+
+def arm_wifi(serial):
+    """Switches adbd to TCP on port 5555 when the phone is reached over USB or wireless debugging: it can then be
+    found at a fixed port, without a cable or mDNS (which some routers do not relay between Wi-Fi and Ethernet).
+    Has to be redone after each phone restart."""
+    if serial.endswith(f":{WIFI_PORT}"):
+        return
+    try:
+        if adb(serial, "shell", "getprop", "service.adb.tcp.port").stdout.decode().strip() == str(WIFI_PORT):
+            return
+    except Exception:
+        return
+    wireless = is_wireless(serial)
+    r = adb(serial, "tcpip", str(WIFI_PORT), timeout=15)
+    log(f"phone network mode enabled (port {WIFI_PORT})" if r.returncode == 0
+        else "could not enable network mode")
+    if r.returncode != 0:
+        return
+    if wireless:
+        time.sleep(3)
+        adb_connect_wifi(None)
+        return True
+    adb(serial, "wait-for-usb-device", timeout=15)
+    return False
+
+
+def find_device(wanted=None, args=None):
+    """(adb connection, None) for the selected (or first) phone, otherwise (None, message for the page)."""
+    reg = load_registry()
+    want = wanted or reg.get("selected")
+    for attempt in (0, 1):
+        try:
+            phones = online_phones()
+        except Exception as e:
+            return None, f"adb isn't responding: {e}"
+        reg = sync_registry(phones)
+        if want:
+            p = phones.get(want) or next((q for q in phones.values() if want in q["transports"]), None)
+            live = first_live(p["transports"]) if p else None
+            if live:
+                return live, None
+        elif phones:
+            order = list(reg["phones"])
+            hw = min(phones, key=lambda h: order.index(h) if h in order else len(order))
+            live = first_live(phones[hw]["transports"])
+            if live:
+                return live, None
+        if attempt == 0 and adb_connect_wifi(args):
+            continue
+        break
+    if "\tunauthorized" in adb(None, "devices").stdout.decode():
+        return None, "Allow debugging: accept the prompt shown on the phone."
+    if want:
+        name = reg["phones"].get(want, {}).get("name", want)
+        return None, (f"{name} is unreachable: is it on, on the same Wi-Fi (or Tailscale), with wireless debugging on? "
+                      "After a phone restart, turn wireless debugging back on or plug it in over USB once.")
+    return None, "No phone found: press + Add at the top of the page, or plug one in over USB."
+
+
+def ensure_jar():
+    if os.path.exists(JAR_PATH):
+        return JAR_PATH
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    log(f"downloading the scrcpy server {SCRCPY_VERSION}…")
+    with urllib.request.urlopen(SERVER_JAR_URL, timeout=60) as r:
+        data = r.read()
+    tmp = JAR_PATH + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, JAR_PATH)
+    return JAR_PATH
+
+
+def recv_exact(sock, n):
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        k = sock.recv_into(view[got:])
+        if not k:
+            return None
+        got += k
+    return bytes(buf)
+
+
+def i16fp(v):
+    """Float [-1, 1] -> signed 16-bit fixed point (sc_float_to_i16fp)."""
+    v = max(-1.0, min(1.0, v))
+    return max(-0x8000, min(0x7FFF, int(v * 0x8000)))
+
+
+def u16fp(v):
+    v = max(0.0, min(1.0, v))
+    return 0xFFFF if v >= 1.0 else int(v * 0x10000)
+
+
+# --------------------------------------------------------------------------------------------------
+# Visitors and shared state
+
+
+class Client:
+    """One open page. A dedicated thread sends, so that a slow visitor does not slow the others down."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.q = queue.Queue(maxsize=120)
+        self.need_key = True
+        self.pointers = {}  # id -> (x, y) normalised, to release them if the page closes
+
+    def push(self, item):
+        try:
+            self.q.put_nowait(item)
+            return True
+        except queue.Full:
+            with self.q.mutex:
+                self.q.queue.clear()
+            self.need_key = True
+            return False
+
+    def sender(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            try:
+                self.ws.send(item)
+            except (ConnectionClosed, OSError):
+                return
+
+
+class Hub:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = set()
+        self.viewers = threading.Event()
+        self.state = {"connected": False, "device": None, "width": 0, "height": 0,
+                      "error": "Waiting for a visitor", "screen_off": False, "viewers": 0, "frames": 0, "secure": None,
+                      "phones": [], "selected": None}
+        self.config = None
+        self.control = None
+        self.control_lock = threading.Lock()
+        self.last_reset = 0.0
+        self.serial = None
+        self.poke = threading.Event()  # read the code screen again now (after a tap)
+        self.switch = threading.Event()  # switch phones: the running session stops
+        self.current = None  # hardware serial number of the phone on screen
+
+    # state -------------------------------------------------------------------------------------
+    def set_state(self, **kw):
+        with self.lock:
+            self.state.update(kw)
+            msg = json.dumps({"t": "state", **self.state}, ensure_ascii=False)
+            clients = list(self.clients)
+        for c in clients:
+            c.push(msg)
+
+    def state_online(self, hw):
+        with self.lock:
+            return any(p.get("id") == hw and p.get("online") for p in self.state.get("phones") or [])
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+    def add(self, c):
+        with self.lock:
+            self.clients.add(c)
+            n = len(self.clients)
+        self.viewers.set()
+        self.set_state(viewers=n)
+        if self.control:
+            self.request_keyframe(force=True)
+
+    def remove(self, c):
+        with self.lock:
+            self.clients.discard(c)
+            n = len(self.clients)
+        if n == 0:
+            self.viewers.clear()
+        c.push(None)
+        self.set_state(viewers=n)
+
+    def count(self):
+        with self.lock:
+            return len(self.clients)
+
+    # video -------------------------------------------------------------------------------------
+    def on_config(self, data):
+        self.config = b"\x01" + data
+        with self.lock:
+            clients = list(self.clients)
+        for c in clients:
+            if not c.need_key:
+                c.push(self.config)
+
+    def on_frame(self, key, pts, data):
+        msg = bytes((2, 1 if key else 0)) + pts.to_bytes(8, "big") + data
+        lagging = False
+        with self.lock:
+            clients = list(self.clients)
+            self.state["frames"] += 1
+        for c in clients:
+            if c.need_key:
+                if not key or not self.config:
+                    lagging = True
+                    continue
+                c.need_key = False
+                c.push(self.config)
+            if not c.push(msg):
+                lagging = True
+        if lagging:
+            self.request_keyframe()
+
+    def request_keyframe(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.last_reset < 1.0:
+            return
+        self.last_reset = now
+        self.send_control(bytes((C_RESET_VIDEO,)))
+
+    # control -----------------------------------------------------------------------------------
+    def send_control(self, payload):
+        with self.control_lock:
+            sock = self.control
+            if not sock:
+                return False
+            try:
+                sock.sendall(payload)
+                return True
+            except OSError:
+                return False
+
+    def touch(self, action, pid, nx, ny, pressure=1.0):
+        st = self.state
+        w, h = st["width"], st["height"]
+        if not w or not h:
+            return
+        x = int(round(max(0.0, min(1.0, nx)) * (w - 1)))
+        y = int(round(max(0.0, min(1.0, ny)) * (h - 1)))
+        self.send_control(struct.pack(
+            ">BBQiiHHHII", C_TOUCH, action, pid & 0xFFFFFFFFFFFFFFFF, x, y, w, h,
+            u16fp(pressure), 0, 0))
+
+    def scroll(self, nx, ny, hs, vs):
+        st = self.state
+        w, h = st["width"], st["height"]
+        if not w or not h:
+            return
+        x = int(round(max(0.0, min(1.0, nx)) * (w - 1)))
+        y = int(round(max(0.0, min(1.0, ny)) * (h - 1)))
+        self.send_control(struct.pack(
+            ">BiiHHhhI", C_SCROLL, x, y, w, h, i16fp(hs / 16), i16fp(vs / 16), 0))
+
+    def key(self, code, meta=0, action=None):
+        actions = (0, 1) if action is None else (action,)
+        for a in actions:
+            self.send_control(struct.pack(">BBIII", C_KEY, a, code, 0, meta))
+
+    def text(self, s):
+        # scrcpy text injection only types ASCII: accented text goes through a paste
+        if not s.isascii():
+            self.set_clipboard(s, paste=True)
+            return
+        chunk = ""
+        for ch in s:
+            if len((chunk + ch).encode("utf-8")) > TEXT_MAX:
+                self._text(chunk)
+                chunk = ""
+            chunk += ch
+        if chunk:
+            self._text(chunk)
+
+    def _text(self, s):
+        b = s.encode("utf-8")
+        self.send_control(struct.pack(">BI", C_TEXT, len(b)) + b)
+
+    def set_clipboard(self, s, paste):
+        b = s.encode("utf-8")[: 256 * 1024 - 14]
+        self.send_control(struct.pack(">BQBI", C_SET_CLIP, random.getrandbits(62), 1 if paste else 0,
+                                      len(b)) + b)
+
+
+HUB = Hub()
+
+
+# --------------------------------------------------------------------------------------------------
+# scrcpy session
+
+
+def read_device_messages(sock):
+    """Messages from the phone: clipboard (0), ack (1), UHID output (2)."""
+    try:
+        while True:
+            t = recv_exact(sock, 1)
+            if t is None:
+                return
+            if t[0] == 0:
+                n = int.from_bytes(recv_exact(sock, 4) or b"\0\0\0\0", "big")
+                data = recv_exact(sock, n) if n else b""
+                if data is None:
+                    return
+                text = data.decode("utf-8", "replace")
+                msg = json.dumps({"t": "clipboard", "text": text}, ensure_ascii=False)
+                with HUB.lock:
+                    clients = list(HUB.clients)
+                for c in clients:
+                    c.push(msg)
+            elif t[0] == 1:
+                if recv_exact(sock, 8) is None:
+                    return
+            elif t[0] == 2:
+                hdr = recv_exact(sock, 4)
+                if hdr is None:
+                    return
+                size = int.from_bytes(hdr[2:4], "big")
+                if size and recv_exact(sock, size) is None:
+                    return
+            else:
+                log(f"unknown message from the phone: {t[0]}")
+                return
+    except OSError:
+        return
+
+
+# --------------------------------------------------------------------------------------------------
+# Code (PIN) screen: Android hides it from any capture, so it is black in the video. Its structure can still be read
+# with uiautomator (key positions, typed dots, message): the page draws the keypad again on top.
+
+KEY_IDS = {f"key{i}": str(i) for i in range(10)}
+KEY_IDS.update({"delete_button": "delete", "key_enter": "ok"})
+UI_DUMP = "/sdcard/phone-remote-ui.xml"
+UI_LOCK = threading.Lock()  # one read at a time (uiautomator takes about 3 s and writes a single file)
+
+
+def adb_shell(serial, cmd, timeout=15):
+    return subprocess.run(["adb", "-s", serial, "shell", cmd], capture_output=True, text=True,
+                          timeout=timeout).stdout
+
+
+def attr(node, name):
+    m = re.search(name + r'="([^"]*)"', node)
+    return m.group(1) if m else ""
+
+
+def read_secure(serial):
+    with UI_LOCK:
+        return _read_secure(serial)
+
+
+def _read_secure(serial):
+    """None: phone unlocked. {"kind": "lock"}: locked without the keypad.
+    {"kind": "pin"|"password"|"pattern", ...}: entry screen open."""
+    head = adb_shell(serial, "dumpsys window | grep -m1 isKeyguardShowing; dumpsys power | grep -m1 mWakefulness=", 8)
+    if "isKeyguardShowing=true" not in head:
+        return None
+    if "mWakefulness=Awake" not in head:
+        return {"kind": "lock"}  # screen off: nothing to draw
+    xml = ""
+    for _ in range(3):  # uiautomator gets killed now and then (phone memory): empty output
+        xml = adb_shell(serial, f"uiautomator dump {UI_DUMP} >/dev/null 2>&1 && cat {UI_DUMP}; rm -f {UI_DUMP}")
+        if "<hierarchy" in xml:
+            break
+    if "<hierarchy" not in xml:
+        # failed read: keep the previous state rather than making the keypad disappear
+        return HUB.state.get("secure") or {"kind": "lock"}
+    w, h = HUB.state["width"] or 1, HUB.state["height"] or 1
+    nodes = {}
+    keys = []
+    texts = []  # (top, text) of labels, for the message when the screen has no dedicated id
+    entry_top = None
+    for node in re.findall(r"<node [^>]*>", xml):
+        rid = attr(node, "resource-id").split("/")[-1]
+        text = attr(node, "text")
+        b = [int(v) for v in re.findall(r"-?\d+", attr(node, "bounds"))]
+        if rid:
+            nodes.setdefault(rid, node)
+        if rid == "pinEntry" and len(b) == 4:
+            entry_top = b[1]
+        # Android <= 16: keys have the ids key0...key9. Android 17 (Compose screen): buttons without an id, whose
+        # text is the digit.
+        label = KEY_IDS.get(rid) or (text if re.fullmatch(r"\d", text) and attr(node, "class").endswith("Button")
+                                     and attr(node, "clickable") == "true" else None)
+        if label and len(b) == 4:
+            keys.append({"l": label, "x": b[0] / w, "y": b[1] / h,
+                         "w": (b[2] - b[0]) / w, "h": (b[3] - b[1]) / h})
+        elif text and len(b) == 4 and attr(node, "class").endswith("TextView"):
+            texts.append((b[1], text))
+    message = attr(nodes.get("bouncer_primary_message_area", ""), "text") or \
+        attr(nodes.get("bouncer_message_view", ""), "text")
+    if not message and entry_top is not None:
+        message = " ".join(t for top, t in texts if top < entry_top)
+    if ("keyguard_pin_view" in nodes or "pin_pad_grid" in nodes) and keys:
+        entry = nodes.get("pinEntry", "")
+        return {"kind": "pin", "keys": keys, "dots": len(attr(entry, "text")), "message": message}
+    if "keyguard_password_view" in nodes:
+        return {"kind": "password", "message": message}
+    if "keyguard_pattern_view" in nodes:
+        return {"kind": "pattern", "message": message}
+    return {"kind": "lock"}
+
+
+def secure_watcher(serial, stop, drop):
+    """drop(): closes the session when the connection stops answering (the video read itself has no timeout)."""
+    while not stop.is_set():
+        if HUB.count():
+            try:
+                info = read_secure(serial)
+            except Exception as e:
+                log(f"reading the code screen: {e}")
+                info = None
+                if isinstance(e, subprocess.TimeoutExpired) and not stop.is_set() and not answers(serial):
+                    log(f"{serial} no longer answers: looking for another connection")
+                    drop()
+                    return
+            if info != HUB.state.get("secure"):
+                HUB.set_state(secure=info)
+        HUB.poke.wait(1.0 if HUB.state.get("secure") else 2.5)
+        HUB.poke.clear()
+
+
+def swipe_up():
+    HUB.touch(0, -2, 0.5, 0.9)
+    for i in range(1, 31):
+        HUB.touch(2, -2, 0.5, 0.9 - 0.02 * i)
+        time.sleep(0.02)
+    HUB.touch(1, -2, 0.5, 0.3, 0.0)
+
+
+def open_pin_pad():
+    """Wakes the screen and swipes up until the code entry appears."""
+    serial = HUB.serial
+    if not serial:
+        return
+    HUB.key(KEYCODE_WAKEUP)
+    time.sleep(0.5)
+    for _ in range(3):
+        head = adb_shell(serial, "dumpsys window | grep -m1 isKeyguardShowing", 8)
+        if "isKeyguardShowing=true" not in head:
+            break  # already unlocked
+        swipe_up()  # harmless if the keypad is already open
+        time.sleep(0.6)
+        info = read_secure(serial)
+        HUB.set_state(secure=info)
+        if info is None or info["kind"] != "lock":
+            return
+    HUB.poke.set()
+
+
+def run_session(serial, args):
+    jar = ensure_jar()
+    r = adb(serial, "push", jar, DEVICE_JAR, timeout=20)
+    if r.returncode != 0:
+        raise RuntimeError("Couldn't send the scrcpy server to the phone")
+
+    scid = random.getrandbits(31)
+    abstract = f"localabstract:scrcpy_{scid:08x}"
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    r = adb(serial, "reverse", abstract, f"tcp:{port}")
+    if r.returncode != 0:
+        listener.close()
+        raise RuntimeError("adb tunnel failed (phone unplugged?)")
+
+    params = [
+        f"scid={scid:08x}", "log_level=info", "audio=false", "video_codec=h264",
+        f"max_size={args.max_size}", f"max_fps={args.fps}", f"video_bit_rate={args.bitrate}",
+        "stay_awake=true", "clipboard_autosync=true",
+    ]
+    srv = subprocess.Popen(
+        ["adb", "-s", serial, "shell",
+         f"CLASSPATH={DEVICE_JAR} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} "
+         + " ".join(params)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def server_logs():
+        for line in srv.stdout:
+            line = line.decode("utf-8", "replace").rstrip()
+            if line:
+                log(f"[phone] {line}")
+    threading.Thread(target=server_logs, daemon=True).start()
+
+    video = control = None
+    stop = threading.Event()
+    idle_stop = threading.Event()
+    try:
+        listener.settimeout(15)
+        video, _ = listener.accept()
+        control, _ = listener.accept()
+        listener.close()
+        listener = None
+        video.settimeout(15)
+        name = recv_exact(video, 64)
+        codec = recv_exact(video, 4)
+        if codec != b"h264":
+            raise RuntimeError(f"Unexpected video codec: {codec!r}")
+        # continuous stream: no timeout (a still screen sends nothing for a long time)
+        video.settimeout(None)
+        control.settimeout(None)
+        device = (name or b"").rstrip(b"\x00").decode("utf-8", "replace") or "Phone"
+
+        with HUB.control_lock:
+            HUB.control = control
+        HUB.config = None
+        with HUB.lock:
+            for c in HUB.clients:
+                c.need_key = True
+        try:
+            HUB.current = phone_identity(serial)[0]
+        except Exception:
+            HUB.current = None
+        HUB.set_state(connected=True, device=device, error="", screen_off=False,
+                      selected=load_registry().get("selected") or HUB.current)
+        log(f"connected: {device}")
+        subprocess.Popen(["adb", "-s", serial, "shell", "input", "keyevent", str(KEYCODE_WAKEUP)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        threading.Thread(target=read_device_messages, args=(control,), daemon=True).start()
+        HUB.serial = serial
+
+        def drop():
+            for s in (video, control):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        threading.Thread(target=secure_watcher, args=(serial, stop, drop), daemon=True).start()
+
+        def watchdog():
+            idle = None
+            while not stop.wait(0.5):
+                if HUB.switch.is_set():
+                    for s in (video, control):
+                        try:
+                            s.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    return
+                if HUB.count():
+                    idle = None
+                    continue
+                idle = idle or time.monotonic()
+                if time.monotonic() - idle >= args.linger:
+                    log("no visitor left: session stopped")
+                    idle_stop.set()
+                    for s in (video, control):
+                        try:
+                            s.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        while True:
+            hdr = recv_exact(video, 12)
+            if hdr is None:
+                break
+            head = int.from_bytes(hdr[:8], "big")
+            if head & F_SESSION:
+                w = int.from_bytes(hdr[4:8], "big")
+                h = int.from_bytes(hdr[8:12], "big")
+                HUB.set_state(width=w, height=h)
+                continue
+            size = int.from_bytes(hdr[8:12], "big")
+            data = recv_exact(video, size)
+            if data is None:
+                break
+            if head & F_CONFIG:
+                HUB.on_config(data)
+            else:
+                HUB.on_frame(bool(head & F_KEY), head & PTS_MASK, data)
+    finally:
+        stop.set()
+        with HUB.control_lock:
+            HUB.control = None
+        HUB.config = None
+        HUB.serial = None
+        HUB.current = None
+        HUB.state["secure"] = None
+        if HUB.switch.is_set():
+            HUB.set_state(connected=False, error="Switching phone…")
+        elif idle_stop.is_set():
+            HUB.set_state(connected=False, error="Idle: the session resumes as soon as a page opens")
+        else:
+            HUB.set_state(connected=False, error="Phone disconnected, reconnecting…")
+        for s in (video, control, listener):
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        try:
+            srv.terminate()
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+        try:
+            adb(serial, "reverse", "--remove", abstract, timeout=3)
+        except Exception:
+            pass
+
+
+def manager(args):
+    while True:
+        HUB.viewers.wait()
+        HUB.switch.clear()
+        try:
+            serial, err = find_device(args.device, args)
+            if not serial:
+                HUB.set_state(connected=False, error=err)
+                time.sleep(2)
+                continue
+            if arm_wifi(serial):
+                continue  # adbd restarted in TCP mode: the wireless connection changed, look for the phone again
+        except Exception as e:  # adb failure (timeout...): log and retry, the thread goes on
+            log(f"device search: {e}")
+            HUB.set_state(connected=False, error=f"Error: {e}")
+            time.sleep(2)
+            continue
+        HUB.set_state(error="Connecting to the phone…")
+        try:
+            run_session(serial, args)
+        except Exception as e:
+            log(f"session: {e}")
+            HUB.set_state(connected=False, error=f"Error: {e}")
+            time.sleep(2)
+        time.sleep(0.5)
+
+
+def phones_watcher():
+    """Keeps the list of phones (paired, reachable) shown in the page up to date."""
+    last = None
+    while True:
+        HUB.viewers.wait()
+        try:
+            online = online_phones()
+            reg = sync_registry(online)
+            phones = [{"id": hw, "name": p.get("name") or hw, "online": hw in online}
+                      for hw, p in reg["phones"].items()]
+            snap = (json.dumps(phones), reg.get("selected"))
+            if snap != last:
+                last = snap
+                HUB.set_state(phones=phones, selected=reg.get("selected") or HUB.current)
+        except Exception as e:
+            log(f"phone list: {e}")
+        time.sleep(4)
+
+
+def keep_armed():
+    """Runs without any page open: when wireless debugging of a paired phone comes back after a restart (seen over
+    mDNS), switches adbd to TCP on port 5555 again. Does nothing while one of its :5555 addresses answers."""
+    while True:
+        time.sleep(30)
+        try:
+            for hw, p in load_registry()["phones"].items():
+                addrs = p.get("addrs", [])
+                if not addrs or any(a in ready_transports() for a in addrs):
+                    continue
+                adb_connect_wifi(None)
+                ready = ready_transports()
+                if any(a in ready for a in addrs):
+                    continue
+                # wireless debugging: mDNS name (adb-<serial>-xxx._adb-tls-connect) or variable IP:port joined by adb connect
+                tls = next((t for t in ready if hw in t and is_wireless(t) and ":" not in t), None) or next(
+                    (t for t in online_phones().get(hw, {}).get("transports", [])
+                     if ":" in t and not t.endswith(f":{WIFI_PORT}")), None)
+                if tls:
+                    log(f"{p.get('name') or hw}: wireless debugging is back, re-arming port {WIFI_PORT}")
+                    arm_wifi(tls)
+        except Exception as e:
+            log(f"re-arming port {WIFI_PORT}: {e}")
+
+
+def select_phone(hw):
+    with REG_LOCK:
+        reg = load_registry()
+        reg["selected"] = hw or None
+        save_registry(reg)
+    HUB.set_state(selected=hw or HUB.current)
+    if hw and hw != HUB.current:
+        HUB.set_state(connected=False, error="Switching phone…")
+        HUB.switch.set()
+
+
+def forget_phone(hw):
+    with REG_LOCK:
+        reg = load_registry()
+        p = reg["phones"].pop(hw, None)
+        if reg.get("selected") == hw:
+            reg["selected"] = None
+        save_registry(reg)
+    for t, (h, _) in list(_IDENTITY.items()):
+        if h == hw and ":" in t:
+            adb(None, "disconnect", t, timeout=8)
+    if p:
+        for a in p.get("addrs", []):
+            adb(None, "disconnect", a, timeout=8)
+    if hw == HUB.current:
+        HUB.switch.set()
+
+
+# --------------------------------------------------------------------------------------------------
+# Input from the page
+
+
+def poke_secure():
+    if HUB.state.get("secure"):
+        threading.Timer(0.35, HUB.poke.set).start()
+
+
+def handle_input(c, m):
+    t = m.get("t")
+    if t in ("text", "key") or (t == "touch" and int(m.get("a", 0)) == 1):
+        poke_secure()
+    if t == "touch":
+        pid = int(m["id"])
+        a = int(m["a"])
+        x, y = float(m["x"]), float(m["y"])
+        if a == 0:
+            c.pointers[pid] = (x, y)
+        elif a in (1, 3):
+            c.pointers.pop(pid, None)
+        else:
+            c.pointers[pid] = (x, y)
+        HUB.touch(a, pid, x, y, 0.0 if a in (1, 3) else 1.0)
+    elif t == "scroll":
+        HUB.scroll(float(m["x"]), float(m["y"]), float(m.get("h", 0)), float(m.get("v", 0)))
+    elif t == "key":
+        HUB.key(int(m["k"]), int(m.get("m", 0)))
+    elif t == "text":
+        HUB.text(str(m.get("s", "")))
+    elif t == "paste":
+        HUB.set_clipboard(str(m.get("s", "")), paste=True)
+    elif t == "cmd":
+        cmd = m.get("c")
+        if cmd in KEYS:
+            HUB.key(KEYS[cmd])
+        elif cmd == "notifications":
+            HUB.send_control(bytes((C_NOTIF,)))
+        elif cmd == "quick_settings":
+            HUB.send_control(bytes((C_SETTINGS,)))
+        elif cmd == "collapse":
+            HUB.send_control(bytes((C_COLLAPSE,)))
+        elif cmd == "rotate":
+            HUB.send_control(bytes((C_ROTATE,)))
+        elif cmd == "back_or_wake":
+            HUB.send_control(bytes((C_BACK_ON, 0)))
+            HUB.send_control(bytes((C_BACK_ON, 1)))
+        elif cmd == "screen":
+            off = bool(m.get("off"))
+            HUB.send_control(bytes((C_DISPLAY_POWER, 0 if off else 1)))
+            HUB.set_state(screen_off=off)
+        elif cmd == "unlock":
+            threading.Thread(target=open_pin_pad, daemon=True).start()
+        elif cmd == "get_clipboard":
+            HUB.send_control(bytes((C_GET_CLIP, 0)))
+    elif t == "keyframe":
+        c.need_key = True
+        HUB.request_keyframe(force=True)
+    elif t == "select":
+        hw = str(m.get("id") or "")
+        # a page opened on one of the listed phones moves away from itself to another one; moving to an offline one
+        # would cancel the choice made from another screen.
+        # Enforced on the server: a page that is already open keeps its old code until it is reloaded.
+        if getattr(c, "self_id", None) and hw != c.self_id and not HUB.state_online(hw):
+            log(f"ignored: page on {c.self_id} chose {hw}, which is offline")
+            return
+        log(f"phone chosen from {getattr(c, 'who', '?')}: {hw}")
+        select_phone(hw)
+    elif t == "forget":
+        threading.Thread(target=forget_phone, args=(str(m.get("id") or ""),), daemon=True).start()
+    elif t == "pair":
+        def job():
+            try:
+                ok, msg, need = pair_phone(re.sub(r"\D", "", str(m.get("code") or "")),
+                                           str(m.get("addr") or "").strip() or None,
+                                           str(m.get("connect") or "").strip() or None,
+                                           str(m.get("name") or "").strip()[:40] or None)
+            except Exception as e:
+                ok, msg, need = False, f"Error: {e}", False
+            c.push(json.dumps({"t": "pair", "ok": ok, "msg": msg, "need_connect": need}, ensure_ascii=False))
+            if ok:
+                HUB.viewers.set()
+        threading.Thread(target=job, daemon=True).start()
+
+
+def own_phone_id(ws):
+    """Serial number of the phone the page is open on (its address is in the list), otherwise None: that page must
+    not show itself (mirror inside a mirror). Behind `tailscale serve` the device is in X-Forwarded-For, which is
+    only trusted together with Tailscale-User-Login."""
+    try:
+        h = ws.request.headers
+        ip = (h.get("X-Forwarded-For") or "").split(",")[0].strip() if h.get("Tailscale-User-Login") else ""
+        if not ip:
+            return None
+        for hw, p in load_registry()["phones"].items():
+            if any(a.rsplit(":", 1)[0] == ip for a in p.get("addrs", [])):
+                return hw
+    except Exception as e:
+        log(f"page device unknown: {e}")
+    return None
+
+
+def ws_handler(ws):
+    c = Client(ws)
+    threading.Thread(target=c.sender, daemon=True).start()
+    c.who = ws.request.headers.get("X-Forwarded-For") or "local"
+    c.self_id = own_phone_id(ws)
+    c.push(json.dumps({"t": "me", "id": c.self_id}))
+    HUB.add(c)
+    try:
+        for raw in ws:
+            if isinstance(raw, bytes):
+                continue
+            try:
+                handle_input(c, json.loads(raw))
+            except (ValueError, KeyError, TypeError) as e:
+                log(f"message ignored: {e}")
+    except ConnectionClosed:
+        pass
+    finally:
+        # a finger left pressed on the real phone would be the worst outcome: release everything
+        for pid, (x, y) in list(c.pointers.items()):
+            HUB.touch(1, pid, x, y, 0.0)
+        c.pointers.clear()
+        HUB.remove(c)
+
+
+def http_response(status, ctype, body):
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    reason = {200: "OK", 403: "Forbidden", 404: "Not Found"}.get(status, "OK")
+    headers = Headers([("Content-Type", ctype), ("Content-Length", str(len(body))),
+                       ("Cache-Control", "no-store"), ("Connection", "close")])
+    return Response(status, reason, headers, body)
+
+
+def process_request(connection, request):
+    path = request.path.split("?", 1)[0]
+    # only known host names are served (localhost, or the public address): protection against DNS rebinding.
+    # The short http://<machine>:PORT address is redirected to the HTTPS page, the only one that can decode video.
+    host = urllib.parse.urlsplit("//" + request.headers.get("Host", "")).hostname or ""
+    url = page_url()
+    if host not in ("127.0.0.1", "localhost", "::1") and host != urllib.parse.urlsplit(url).hostname:
+        if not url:
+            return http_response(403, "text/plain; charset=utf-8", "Unknown host")
+        headers = Headers([("Location", url + request.path), ("Content-Length", "0"),
+                           ("Cache-Control", "no-store"), ("Connection", "close")])
+        return Response(302, "Found", headers, b"")
+    if path == "/ws":
+        # a browser always sends Origin: another web page open here must not drive the phone
+        origin = request.headers.get("Origin")
+        if origin and origin.split("://", 1)[-1].lower() != request.headers.get("Host", "").lower():
+            log(f"websocket refused: origin {origin}")
+            return http_response(403, "text/plain; charset=utf-8", "Forbidden origin")
+        return None
+    if path == "/":
+        return http_response(200, "text/html; charset=utf-8", PAGE["html"])
+    if path == "/status":
+        return http_response(200, "application/json; charset=utf-8",
+                             json.dumps(HUB.snapshot(), ensure_ascii=False))
+    if path == "/manifest.webmanifest":
+        return http_response(200, "application/manifest+json", MANIFEST)
+    if path == "/sw.js":
+        return http_response(200, "text/javascript; charset=utf-8", SERVICE_WORKER)
+    m = re.fullmatch(r"/icon-(180|192|512|maskable-512)\.png", path)
+    if m:
+        return http_response(200, "image/png", base64.b64decode(ICON_PNG[m.group(1)]))
+    if path == "/icon.svg":
+        return http_response(200, "image/svg+xml", ICON)
+    return http_response(404, "text/plain; charset=utf-8", "Not found")
+
+
+def tailnet_url(port):
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=5).stdout
+        name = json.loads(out)["Self"]["DNSName"].rstrip(".")
+        if name:   # empty while tailscaled is still starting (boot): "https://:8461/" redirected nowhere
+            return f"https://{name}:{port}"
+    except Exception:
+        pass
+    return ""
+
+
+PAGE = {"html": "", "https": "", "port": 8461, "public": ""}
+
+
+def page_url():
+    """Public HTTPS address of the page: --public-url, else the tailnet name, read again at each request until
+    Tailscale gives it (not frozen at boot). Empty without either."""
+    if not PAGE["https"]:
+        PAGE["https"] = PAGE["public"] or tailnet_url(PAGE["port"])
+    if PAGE["https"] or not PAGE["html"]:
+        PAGE["html"] = HTML.replace("__PUBLIC_URL__", PAGE["https"] or f"http://127.0.0.1:{PAGE['local']}")
+    return PAGE["https"]
+
+
+def run_server(args):
+    PAGE["port"], PAGE["local"] = args.https_port, args.port
+    PAGE["public"] = (args.public_url or "").rstrip("/")
+    page_url()
+    threading.Thread(target=manager, args=(args,), daemon=True).start()
+    threading.Thread(target=phones_watcher, daemon=True).start()
+    threading.Thread(target=keep_armed, daemon=True).start()
+    try:
+        server = serve(ws_handler, "127.0.0.1", args.port, process_request=process_request,
+                       compression=None, max_size=2 ** 20)
+    except OSError as e:
+        log(f"port {args.port} already in use: {e} (run \"phone-remote status\" to see whether the service is running)")
+        return
+    log(f"interface: http://127.0.0.1:{args.port}" + (f"  ·  {PAGE['https']}" if PAGE["https"] else ""))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("stopped")
+
+
+# --------------------------------------------------------------------------------------------------
+# Installation and status
+
+
+def install(args):
+    unit = os.path.expanduser("~/.config/systemd/user/phone-remote.service")
+    os.makedirs(os.path.dirname(unit), exist_ok=True)
+    script = os.path.abspath(__file__)
+    public = f' --public-url "{args.public_url}"' if args.public_url else ""
+    with open(unit, "w") as f:
+        f.write(f"""[Unit]
+Description=Phone Remote (remote control of Android phones from the browser)
+After=network-online.target
+
+[Service]
+ExecStart={sys.executable} "{script}" --port {args.port}{public}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+""")
+    subprocess.run(["systemctl", "--user", "daemon-reload"])
+    subprocess.run(["systemctl", "--user", "enable", "phone-remote.service"])
+    subprocess.run(["systemctl", "--user", "restart", "phone-remote.service"])
+    if not shutil.which("tailscale"):
+        print(f"Service installed and started. Open: http://127.0.0.1:{args.port}")
+        return
+    # short address http://<machine>:PORT (redirects to HTTPS) plus the HTTPS page on PORT+1
+    subprocess.run(["tailscale", "serve", f"--https={args.port}", "off"], capture_output=True)
+    subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(args.port), f"tcp://127.0.0.1:{args.port}"])
+    subprocess.run(["tailscale", "serve", "--bg", f"--https={args.https_port}",
+                    f"http://127.0.0.1:{args.port}"])
+    print(f"Service installed and started. Open: http://{socket.gethostname()}:{args.port}")
+
+
+def status(args):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/status", timeout=5) as r:
+            print(json.dumps(json.loads(r.read()), indent=2, ensure_ascii=False))
+        print(f"page: {args.public_url or tailnet_url(args.https_port) or f'http://127.0.0.1:{args.port}'}")
+    except Exception as e:
+        print(f"server not running: {e}")
+
+
+def bitrate(s):
+    s = s.strip().upper()
+    mult = {"K": 1_000, "M": 1_000_000}.get(s[-1:], 1)
+    return int(float(s.rstrip("KM")) * mult)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Remote control of Android phones from the browser.")
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "install", "status", "pair"])
+    ap.add_argument("code", nargs="?", default=None, help="pairing code (pair command)")
+    ap.add_argument("--device", default=None, help="adb serial number (default: the first phone)")
+    ap.add_argument("--wifi", default=None,
+                    help="adb network address(es), e.g. 192.0.2.34 (default: known phones)")
+    ap.add_argument("--port", type=int, default=8460)
+    ap.add_argument("--fps", type=int, default=60, help="maximum frames per second")
+    ap.add_argument("--bitrate", type=bitrate, default=bitrate("8M"), help="video bitrate (e.g. 4M, 8M)")
+    ap.add_argument("--max-size", type=int, default=0, help="longest side of the video (0 = native)")
+    ap.add_argument("--linger", type=int, default=30,
+                    help="seconds before stopping the session once the last page is closed")
+    ap.add_argument("--https-port", type=int, default=None,
+                    help="HTTPS port on the tailnet (default: --port + 1)")
+    ap.add_argument("--public-url", default=os.environ.get("PHONE_REMOTE_URL"),
+                    help="HTTPS address of a reverse proxy in front of the server (env PHONE_REMOTE_URL)")
+    args = ap.parse_args()
+    args.https_port = args.https_port or args.port + 1
+    if args.command == "install":
+        install(args)
+    elif args.command == "pair":
+        pair(args)
+    elif args.command == "status":
+        status(args)
+    else:
+        run_server(args)
+
+
+ICON_PNG = {
+    "180": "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",
+    "192": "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",
+    "512": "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",
+    "maskable-512": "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",
+}
+
+MANIFEST = json.dumps({
+    "id": "/", "name": "Phone remote", "short_name": "Phone remote",
+    "description": "Remote control for your Android phone",
+    "start_url": "/", "scope": "/", "display": "standalone", "orientation": "any",
+    "background_color": "#000000", "theme_color": "#000000", "lang": "en",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    ],
+}, ensure_ascii=False)
+
+# Service worker: nothing cached (the screen is live); if the server does not answer, a clear page.
+SERVICE_WORKER = r"""
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (e) => {
+  if (e.request.mode !== 'navigate') return;
+  e.respondWith(fetch(e.request).catch(() => new Response(
+    '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>Phone remote</title><body style="margin:0;height:100vh;height:100dvh;display:grid;place-items:center;background:#000;' +
+    'color:#f5f5f7;font:16px -apple-system,system-ui,sans-serif;text-align:center;padding:24px">' +
+    '<div><p style="font-size:20px;font-weight:600">Can\'t reach the server</p>' +
+    '<p style="color:#98989d">Check that this device can still reach the computer running phone-remote.</p>' +
+    '<p><button onclick="location.reload()" style="font:inherit;min-height:44px;padding:10px 18px;border:0;border-radius:10px;' +
+    'background:#0a84ff;color:#fff">Retry</button></p></div>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
+});
+"""
+
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#c77dff"/><stop offset="1" stop-color="#8a2be2"/></linearGradient></defs><rect width="512" height="512" rx="116" fill="url(#g)"/><rect x="236" y="152" width="140" height="208" rx="38" fill="#fff" fill-opacity=".42"/><rect x="144" y="112" width="156" height="288" rx="44" fill="#fff"/><path d="M200 152h44" fill="none" stroke="#8a2be2" stroke-opacity=".5" stroke-width="18" stroke-linecap="round"/><circle cx="222" cy="350" r="20" fill="#8a2be2"/></svg>"""
+
+HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<title>Phone remote</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Phone remote">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+:root{color-scheme:light;
+--font:-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"Segoe UI",system-ui,sans-serif;
+--font-d:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,"Segoe UI",system-ui,sans-serif;
+--r:18px;--r-s:10px;--ease:cubic-bezier(.23,1,.32,1);
+--bg:#f5f5f7;--zone:rgba(118,118,128,.08);--bg2:rgba(118,118,128,.12);--card:#ffffff;
+--fg:#1d1d1f;--mut:#6e6e73;--line2:rgba(0,0,0,.12);
+--acc:#0071e3;--accfg:#fff;--accsoft:rgba(0,113,227,.12);
+--shadow:0 1px 2px rgba(0,0,0,.04),0 2px 12px rgba(0,0,0,.05);--shadow2:0 2px 6px rgba(0,0,0,.06),0 18px 48px rgba(0,0,0,.14);
+--ok:#248a3d;--okb:rgba(52,199,89,.14);--warn:#c45f00;--warnb:rgba(255,149,0,.16);--bad:#d70015;--badb:rgba(255,59,48,.12);
+--idle:#6e6e73;--idleb:rgba(118,118,128,.12);--bezel:#1d1d1f}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;
+--bg:#000;--zone:rgba(118,118,128,.16);--bg2:rgba(118,118,128,.24);--card:#1c1c1e;
+--fg:#f5f5f7;--mut:#98989d;--line2:rgba(255,255,255,.14);
+--acc:#0a84ff;--accsoft:rgba(10,132,255,.2);
+--shadow:0 0 0 .5px rgba(255,255,255,.06),0 2px 12px rgba(0,0,0,.4);--shadow2:0 0 0 .5px rgba(255,255,255,.1),0 20px 50px rgba(0,0,0,.7);
+--ok:#30d158;--okb:rgba(48,209,88,.16);--warn:#ff9f0a;--warnb:rgba(255,159,10,.18);--bad:#ff453a;--badb:rgba(255,69,58,.18);
+--idle:#98989d;--idleb:rgba(118,118,128,.24);--bezel:#2c2c2e}}
+*{box-sizing:border-box}
+html,body{height:100%;overscroll-behavior:none}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.47 var(--font);letter-spacing:-.011em;height:100dvh;
+  -webkit-font-smoothing:antialiased;display:flex;flex-direction:column;overflow:hidden}
+button,select{-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+/* safe areas: status bar at the top, gesture bar at the bottom, side notch in landscape */
+header{display:flex;align-items:center;gap:12px;flex:none;
+  padding:max(12px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) 12px max(20px,env(safe-area-inset-left))}
+header h1{font:600 17px/1.2 var(--font-d);letter-spacing:-.02em;margin:0}
+#device{color:var(--mut);font-size:14px}
+#phoneSel{font:inherit;font-size:14px;font-weight:500;color:var(--fg);background:var(--bg2);border:0;border-radius:var(--r-s);
+  padding:6px 30px 6px 12px;max-width:min(240px,40vw);cursor:pointer;appearance:none;-webkit-appearance:none;
+  background-image:linear-gradient(45deg,transparent 50%,var(--mut) 50%),linear-gradient(135deg,var(--mut) 50%,transparent 50%);
+  background-position:calc(100% - 15px) 52%,calc(100% - 10px) 52%;background-size:5px 5px;background-repeat:no-repeat}
+#phoneSel[hidden]{display:none}
+.hbtn{font:inherit;font-size:14px;font-weight:500;border:0;white-space:nowrap;flex:none;border-radius:var(--r-s);padding:6px 12px;cursor:pointer;
+  background:var(--accsoft);color:var(--acc);transition:transform .16s var(--ease)}
+.hbtn:active{transform:scale(.96)}
+.hbtn.ghost{background:transparent;color:var(--mut)}
+@media (hover:hover) and (pointer:fine){.hbtn.ghost:hover{background:var(--bg2);color:var(--fg)}}
+dialog{border:0;border-radius:var(--r);padding:0;background:var(--card);color:var(--fg);box-shadow:var(--shadow2);
+  width:min(440px,calc(100vw - 32px))}
+dialog::backdrop{background:rgba(0,0,0,.35)}
+dialog:focus{outline:none}
+dialog form{display:flex;flex-direction:column;gap:12px;padding:22px}
+dialog h2{margin:0;font:600 19px/1.25 var(--font-d);letter-spacing:-.02em}
+dialog ol{margin:0;padding-left:20px;color:var(--mut);font-size:14px;display:flex;flex-direction:column;gap:4px}
+dialog ol b{color:var(--fg);font-weight:600}
+dialog label{display:flex;flex-direction:column;gap:5px;font-size:13px;font-weight:600;color:var(--mut)}
+dialog label[hidden]{display:none}
+dialog input{font:inherit;font-size:16px;color:var(--fg);background:var(--bg2);border:0;border-radius:var(--r-s);padding:9px 12px;
+  font-variant-numeric:tabular-nums}
+.fmsg{margin:0;font-size:14px;min-height:1.2em;color:var(--mut)}
+.fhint{display:none;margin:-6px 0 0;font-size:12.5px;color:var(--mut)}
+@media (pointer:coarse){.fhint{display:block}}
+.fmsg.bad{color:var(--bad)}.fmsg.ok{color:var(--ok)}
+dialog .row{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}
+dialog .row .end{display:flex;gap:8px;margin-left:auto}
+.hbtn.primary{background:var(--acc);color:var(--accfg)}
+.hbtn.danger{background:transparent;color:var(--bad)}
+.spacer{flex:1}
+.pill{border-radius:99px;padding:4px 11px 4px 9px;font-size:12.5px;font-weight:600;white-space:nowrap;display:inline-flex;align-items:center;gap:7px;letter-spacing:0}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.pill.idle{background:var(--idleb);color:var(--idle)}.pill.ok{background:var(--okb);color:var(--ok)}
+.pill.warn{background:var(--warnb);color:var(--warn)}.pill.bad{background:var(--badb);color:var(--bad)}
+#fps{font-variant-numeric:tabular-nums;color:var(--mut);font-size:12.5px;min-width:74px;text-align:right}
+
+main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:22px;overflow:hidden;
+  padding:4px max(20px,env(safe-area-inset-right)) 12px max(20px,env(safe-area-inset-left))}
+#stage{flex:none;display:flex;align-items:center;justify-content:center}
+.phone{position:relative;padding:10px;background:var(--bezel);border-radius:38px;box-shadow:var(--shadow2)}
+canvas{display:block;border-radius:28px;background:#000;touch-action:none;cursor:default;outline:none;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+/* "typing goes to the phone" outline: useful with a real keyboard, noise on a touch screen */
+@media (pointer:fine){.phone.kbd::after{content:"";position:absolute;inset:6px;border-radius:32px;pointer-events:none;
+  box-shadow:0 0 0 2.5px color-mix(in srgb,var(--acc) 70%,transparent)}}
+#overlay{position:absolute;inset:10px;border-radius:28px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:14px;padding:28px;text-align:center;color:#f5f5f7;background:rgba(0,0,0,.72);
+  font-size:15px;transition:opacity .25s ease}
+#overlay.hide{opacity:0;pointer-events:none}
+#overlay a{color:#64d2ff}
+.spin{width:28px;height:28px;border-radius:50%;border:3px solid rgba(255,255,255,.2);border-top-color:#fff;animation:sp 0.9s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+nav{flex:none;display:flex;flex-direction:column;gap:6px;background:var(--card);border-radius:var(--r);
+  padding:8px;box-shadow:var(--shadow);max-height:100%;overflow:auto}
+nav .sep{height:.5px;background:var(--line2);margin:4px 8px}
+.tool{border:0;background:transparent;color:var(--fg);border-radius:12px;width:76px;padding:8px 4px 7px;
+  display:flex;flex-direction:column;align-items:center;gap:4px;font:inherit;font-size:11.5px;font-weight:500;
+  letter-spacing:0;cursor:pointer;transition:transform .16s var(--ease),background-color .2s ease}
+.tool svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.tool:active{transform:scale(.94)}
+.tool.on{background:var(--accsoft);color:var(--acc)}
+.tool[disabled]{opacity:.35;cursor:default}
+.tool[hidden]{display:none}
+#moreBtn{display:none}
+#more{display:contents}
+@media (hover:hover) and (pointer:fine){.tool:not([disabled]):hover{background:var(--bg2)}.tool.on:hover{background:var(--accsoft)}}
+@media (min-width:721px) and (max-height:1000px){nav{gap:1px;padding:6px}nav .sep{margin:3px 8px}
+  .tool{padding:5px 4px 4px;gap:2px}.tool svg{width:20px;height:20px}}
+.only-touch{display:none}
+@media (pointer:coarse){.only-touch{display:flex}}
+
+footer{flex:none;text-align:center;font-size:12.5px;color:var(--mut);padding:0 16px max(12px,env(safe-area-inset-bottom))}
+footer b{font-weight:600;color:var(--fg)}
+footer details{position:relative;display:inline-block}
+footer summary{cursor:pointer;list-style:none;padding:6px 12px;border-radius:8px}
+footer summary::-webkit-details-marker{display:none}
+footer summary:hover{color:var(--fg)}
+footer details p{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);width:max-content;max-width:min(720px,92vw);margin:0 0 4px;padding:10px 14px;border-radius:12px;background:var(--card);border:1px solid var(--line2);box-shadow:0 8px 24px rgba(0,0,0,.25);line-height:1.6;text-align:left}
+#toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translate(-50%,20px);opacity:0;background:var(--card);color:var(--fg);
+  padding:10px 16px;border-radius:14px;box-shadow:var(--shadow2);font-size:14px;font-weight:500;transition:all .3s var(--ease);
+  pointer-events:none;max-width:min(520px,90vw);text-align:center}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+#secure{position:absolute;inset:10px;border-radius:28px;overflow:hidden;pointer-events:none}
+#secure .key{position:absolute;display:flex;align-items:center;justify-content:center;border-radius:50%;
+  background:rgba(255,255,255,.13);color:#fff;font:500 clamp(14px,2.6vh,30px)/1 var(--font-d)}
+#secure .key.act{background:transparent;font-size:clamp(11px,1.7vh,18px);font-weight:600;color:#cfd3da}
+#secure .msg{position:absolute;left:6%;right:6%;top:14%;text-align:center;color:#fff;font:600 clamp(13px,2.1vh,22px)/1.3 var(--font-d)}
+#secure .msg small{display:block;margin-top:.5em;font:400 clamp(10px,1.4vh,14px)/1.4 var(--font);color:#aeb3bb}
+#secure .dots{position:absolute;left:10%;right:10%;top:33%;text-align:center;color:#fff;font-size:clamp(16px,3vh,34px);letter-spacing:.35em;min-height:1em}
+#secure .msg.warn{color:#ffb340}
+@media (max-width:720px){#secure{inset:6px;border-radius:24px}}
+#kbdproxy{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;resize:none;font-size:16px}
+:focus-visible{outline:3px solid color-mix(in srgb,var(--acc) 55%,transparent);outline-offset:2px}
+
+@media (pointer:coarse){
+  .hbtn{min-height:44px;padding:10px 16px;font-size:15px}
+  #phoneSel{min-height:44px;font-size:16px}
+  .tool{font-size:12px}
+  dialog .row .end{gap:10px}
+}
+@media (max-width:720px){
+  header{gap:8px;padding:max(8px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 8px max(10px,env(safe-area-inset-left))}
+  header h1{display:none}
+  #phoneSel{max-width:none;flex:1 1 auto;min-width:0;min-height:44px;font-size:16px}
+  #device{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:500;color:var(--fg)}
+  #device:empty{display:none}
+  #addBtn .lbl{display:none}
+  #addBtn{min-width:44px;min-height:44px;padding:0 12px;font-size:20px;line-height:1}
+  #fps{display:none}
+  main{flex-direction:column;gap:8px;
+    padding:0 max(10px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}
+  /* a single row without scrolling: the essentials, the rest behind More */
+  nav{flex-direction:row;width:100%;max-width:520px;overflow:visible;padding:4px;gap:2px;flex:none}
+  nav > .sep{display:none}
+  .tool{flex:1 1 0;width:auto;min-width:max-content;min-height:54px;padding:7px 3px 6px;font-size:12px;white-space:nowrap}
+  #moreBtn{display:flex;flex:0 0 52px}
+  #more:not([open]){display:none}
+  #more[open]{position:fixed;inset:auto 0 0 0;margin:0;width:auto;max-width:none;max-height:85dvh;overflow:auto;
+    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;border-radius:22px 22px 0 0;
+    padding:14px max(12px,env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+    transition:transform .3s var(--ease)}
+  @starting-style{#more[open]{transform:translateY(100%)}}
+  #more::backdrop{background:rgba(0,0,0,.4)}
+  #more:focus{outline:none}
+  #more .sep{display:none}
+  #more .tool{min-height:70px;padding:10px 4px 8px;font-size:12.5px;white-space:normal;line-height:1.2;text-align:center}
+  #more [data-cmd=notifications]{order:1}#more [data-cmd=quick_settings]{order:2}#pasteBtn{order:3}#screenBtn{order:4}
+  #more [data-cmd=volup]{order:5}#more [data-cmd=voldown]{order:6}#more [data-cmd=power]{order:7}#more [data-cmd=rotate]{order:8}
+  #fullBtn{order:9}#installBtn{order:10}
+  #toast{bottom:calc(env(safe-area-inset-bottom) + 84px)}
+  .phone{padding:6px;border-radius:30px}
+  canvas{border-radius:24px}
+  #overlay{inset:6px;border-radius:24px}
+  footer{display:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Phone remote</h1>
+  <select id="phoneSel" aria-label="Phone shown" hidden></select>
+  <span id="device"></span>
+  <button class="hbtn" id="addBtn" title="Pair another phone with wireless debugging" aria-label="Add a phone">+<span class="lbl"> Add</span></button>
+  <span class="spacer"></span>
+  <span id="fps"></span>
+  <span id="pill" class="pill idle">Connecting…</span>
+</header>
+<main>
+  <div id="stage">
+    <div class="phone" id="phone">
+      <canvas id="screen" width="1008" height="2244" tabindex="0" aria-label="Phone screen"></canvas>
+      <div id="secure" hidden></div>
+      <div id="overlay"><div class="spin"></div><div id="overlayText">Connecting to the phone…</div></div>
+    </div>
+  </div>
+  <nav id="tools" aria-label="Phone buttons">
+    <button class="tool" data-cmd="unlock" title="Wake the phone and open the code pad"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8.5 11V8a3.5 3.5 0 0 1 6.8-1.2"/></svg>Unlock</button>
+    <div class="sep"></div>
+    <button class="tool" data-cmd="back" title="Back (right click or Esc)"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>
+    <button class="tool" data-cmd="home" title="Home screen (middle click)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>Home</button>
+    <button class="tool" data-cmd="recents" title="Recent apps"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>Apps</button>
+    <button class="tool only-touch" id="kbdBtn" title="Open the keyboard to type on the phone" aria-label="Keyboard: type on the phone"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M17 10h.01M8 14h8"/></svg>Keyboard</button>
+    <dialog id="more" aria-label="More phone buttons" tabindex="-1">
+    <div class="sep"></div>
+    <button class="tool" data-cmd="notifications" title="Open notifications"><svg viewBox="0 0 24 24"><path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>Notifications</button>
+    <button class="tool" data-cmd="quick_settings" title="Open quick settings (Wi-Fi, Bluetooth…)"><svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h3M13 17h7"/><circle cx="16" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></svg>Settings</button>
+    <div class="sep"></div>
+    <button class="tool" data-cmd="volup" title="Volume up"><svg viewBox="0 0 24 24"><path d="M3 9.5v5h3.5L11 18.5v-13L6.5 9.5z"/><path d="M15 12h6M18 9v6"/></svg>Volume +</button>
+    <button class="tool" data-cmd="voldown" title="Volume down"><svg viewBox="0 0 24 24"><path d="M3 9.5v5h3.5L11 18.5v-13L6.5 9.5z"/><path d="M15 12h6"/></svg>Volume −</button>
+    <button class="tool" data-cmd="power" title="Power button: lock or wake the screen"><svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 7a8 8 0 1 0 11.4 0"/></svg>Lock</button>
+    <button class="tool" data-cmd="rotate" title="Rotate the phone's screen"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.5h-4.5"/></svg>Rotate</button>
+    <div class="sep"></div>
+    <button class="tool" id="screenBtn" title="Turn the phone's screen off to save battery; you can still see and control it here"><svg viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M4 4l16 16"/></svg>Screen off</button>
+    <button class="tool" id="pasteBtn" title="Paste the text copied on this device onto the phone (or Ctrl+V)"><svg viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2.5"/><path d="M9.5 5V3.5h5V5"/></svg>Paste</button>
+    <button class="tool" id="installBtn" hidden title="Install as an app (icon on the desktop or home screen)"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19h14"/></svg>Install</button>
+    <button class="tool" id="fullBtn" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>Full screen</button>
+    </dialog>
+    <button class="tool" id="moreBtn" aria-haspopup="dialog" aria-controls="more" title="More buttons: notifications, volume, lock, rotate…"><svg viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18.5" cy="12" r="1.3"/></svg>More</button>
+  </nav>
+</main>
+<footer><details id="mouseHelp"><summary>Mouse shortcuts</summary><p>
+  <b>Click</b> tap · <b>Drag</b> swipe · <b>Hold</b> long press · <b>Scroll wheel</b> scroll ·
+  <b>Right click</b> back · <b>Middle click</b> home · <b>Ctrl + drag</b> pinch to zoom ·
+  <b>Keyboard</b> type (click the screen first)
+</p></details></footer>
+<textarea id="kbdproxy" aria-label="Text to type on the phone" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<div id="toast"></div>
+<dialog id="addDlg" tabindex="-1">
+  <form id="addForm" novalidate>
+    <h2>Add a phone</h2>
+    <ol>
+      <li>On the phone, on the same Wi-Fi as the computer running phone-remote: <b>Developer options</b> &gt; <b>Wireless debugging</b>, turned on.</li>
+      <li>Tap <b>Pair device with pairing code</b>.</li>
+      <li>Enter the code and the address shown, then press <b>Pair</b>.</li>
+    </ol>
+    <label id="lCode">Wi-Fi pairing code<input id="fCode" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="6" enterkeyhint="next" placeholder="123456"></label>
+    <label id="lAddr">IP address &amp; port (under the code)<input id="fAddr" autocomplete="off" inputmode="decimal" enterkeyhint="go" placeholder="192.0.2.35:37123" aria-describedby="addrHint"></label>
+    <label id="lConnect" hidden>IP address &amp; port at the top of the Wireless debugging screen<input id="fConnect" autocomplete="off" inputmode="decimal" enterkeyhint="go" placeholder="192.0.2.35:41235" aria-describedby="addrHint"></label>
+    <p id="addrHint" class="fhint">No colon on the keypad? A space works too.</p>
+    <label>Name (optional)<input id="fName" autocomplete="off" autocapitalize="words" maxlength="40" enterkeyhint="go" placeholder="Galaxy A16"></label>
+    <p id="fMsg" class="fmsg" role="status"></p>
+    <div class="row">
+      <button type="button" class="hbtn danger" id="forgetBtn" hidden>Remove this phone</button>
+      <span></span>
+      <div class="end"><button type="button" class="hbtn ghost" id="fCancel">Close</button>
+      <button type="submit" class="hbtn primary" id="fOk">Pair</button></div>
+    </div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d'), phone = $('phone'), stage = $('stage');
+const overlay = $('overlay'), overlayText = $('overlayText'), pill = $('pill');
+let ws = null, state = {}, decoder = null, codecStr = '', configData = null, needKey = true;
+let frames = 0, lastFpsAt = performance.now();
+let videoW = 1008, videoH = 2244;
+
+function toast(msg, ms = 2600) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms);
+}
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+// ---------- layout: the phone fills the available space without distortion ----------
+const main = document.querySelector('main'), nav = $('tools');
+function fit() {
+  const pad = parseFloat(getComputedStyle(phone).paddingLeft) * 2;
+  const ms = getComputedStyle(main), gap = parseFloat(ms.rowGap) || 0;
+  const column = ms.flexDirection === 'column';
+  let aw = main.clientWidth - parseFloat(ms.paddingLeft) - parseFloat(ms.paddingRight) - pad;
+  let ah = main.clientHeight - parseFloat(ms.paddingTop) - parseFloat(ms.paddingBottom) - pad;
+  if (column) ah -= nav.offsetHeight + gap; else aw -= nav.offsetWidth + gap;
+  if (aw <= 0 || ah <= 0) return;
+  const s = Math.min(aw / videoW, ah / videoH);
+  canvas.style.width = Math.floor(videoW * s) + 'px';
+  canvas.style.height = Math.floor(videoH * s) + 'px';
+}
+new ResizeObserver(fit).observe(main);
+
+function setVideoSize(w, h) {
+  if (!w || !h || (w === videoW && h === videoH)) return;
+  videoW = w; videoH = h; canvas.width = w; canvas.height = h; fit();
+}
+
+// ---------- displayed state ----------
+// Page opened on one of the listed phones: that phone does not show itself
+let selfId = null;
+function othersOnly(list) { return selfId ? list.filter(p => p.id !== selfId) : list; }
+function leaveSelf(s) {
+  if (!selfId || s.selected !== selfId) return;
+  // only a reachable phone: switching to an offline one would cancel a choice made elsewhere
+  const o = othersOnly(s.phones || []).find(p => p.online);
+  if (o) { needKey = true; send({ t: 'select', id: o.id }); }
+}
+function renderPhones(s) {
+  const sel = $('phoneSel'), list = othersOnly(s.phones || []);
+  const cur = (list.some(p => p.id === s.selected) ? s.selected : (list[0] && list[0].id)) || '';
+  const sig = JSON.stringify([list, cur]);
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.innerHTML = '';
+    for (const p of list) {
+      const o = document.createElement('option');
+      o.value = p.id; o.textContent = p.name + (p.online ? '' : ' (offline)');
+      sel.appendChild(o);
+    }
+    if (cur) sel.value = cur;
+  }
+  sel.hidden = list.length < 2;
+  // name given in the list rather than the model announced by the phone ("SM-A165F")
+  const shown = list.find(p => p.id === cur);
+  $('device').textContent = list.length < 2 ? ((shown && shown.name) || s.device || '') : '';
+}
+function render() {
+  const s = state;
+  renderPhones(s);
+  $('screenBtn').classList.toggle('on', !!s.screen_off);
+  let cls = 'idle', label = 'Connecting…', msg = '', spin = true;
+  if (!ws || ws.readyState !== 1) { cls = 'warn'; label = 'Offline'; msg = 'Connecting to the server…'; }
+  else if (selfId && s.selected === selfId) {   // the server shows this phone for another screen: no mirror here
+    const me = (s.phones || []).find(p => p.id === selfId);
+    cls = 'idle'; label = 'Not shown here'; spin = false;
+    msg = ((me && me.name) || 'This phone') + ' is the one being controlled from another screen, so this page cannot show it. ' +
+      'It switches by itself as soon as another paired phone is online.';
+  }
+  else if (s.connected && !needKey) { cls = 'ok'; label = 'Connected'; }
+  else if (s.connected) { cls = 'idle'; label = 'Connected'; msg = 'Receiving the picture…'; }
+  else if (s.error && /^(Error|No phone|Allow debugging)|unreachable/.test(s.error)) {
+    cls = 'bad'; label = 'Phone not found'; msg = s.error; spin = false;
+    if (selfId) {   // page open on a listed phone: it does not show itself, and no other is reachable
+      const me = (s.phones || []).find(p => p.id === selfId), others = othersOnly(s.phones || []);
+      msg = 'This page is open on ' + ((me && me.name) || 'this phone') + ', which cannot show itself. ' +
+        (others.length ? others.map(p => p.name).join(', ') + ' is offline: turn it on (Wi-Fi or Tailscale, wireless debugging) or plug it in over USB.'
+                       : 'No other phone is paired: open this page from another device, or press + Add.');
+    }
+  }
+  else { cls = 'warn'; label = 'Connecting…'; msg = s.error || 'Connecting to the phone…'; }
+  pill.className = 'pill ' + cls; pill.textContent = label;
+  overlay.classList.toggle('hide', !msg);
+  overlay.querySelector('.spin').style.display = spin ? '' : 'none';
+  if (msg) overlayText.textContent = msg;
+  renderSecure(s.connected ? s.secure : null);
+  document.querySelectorAll('.tool').forEach(b => b.disabled = !(s.connected && ws && ws.readyState === 1) && !['fullBtn', 'installBtn', 'moreBtn'].includes(b.id));
+}
+// Code screen: black in the video (Android hides it), so the keypad is drawn again at the right places;
+// taps go through this drawing and reach the real keys of the phone.
+function lockMessage(t) {
+  if (!t) return '';
+  let m;
+  // Android's own text, in the phone's language: only English and French are matched
+  if (/wrong|incorrect|erron/i.test(t)) return 'Wrong code';
+  if ((m = t.match(/(\d+)\s*sec/i))) return 'Too many attempts: try again in ' + m[1] + ' s';
+  if (/password|mot de passe/i.test(t)) return 'Enter the password';  // before "saisi|entrez": "Saisissez votre mot de passe"
+  if (/pattern|schéma|motif/i.test(t)) return 'Draw the pattern';
+  if (/pin|saisi|entrez/i.test(t)) return 'Enter the code';
+  return t;
+}
+let secureKey = '', secureNow = null, localDots = null;
+// the dots follow typing at once; the phone confirms afterwards (reading it takes about 3 s)
+function pinInput(kind) {
+  if (!secureNow || secureNow.kind !== 'pin') return;
+  const d = localDots === null ? (secureNow.dots || 0) : localDots;
+  localDots = kind === 'digit' ? d + 1 : kind === 'delete' ? Math.max(0, d - 1) : 0;
+  const el = document.querySelector('#secure .dots'); if (el) el.textContent = '•'.repeat(localDots);
+}
+function pinKeyAt(x, y) {
+  if (!secureNow || secureNow.kind !== 'pin') return null;
+  for (const k of secureNow.keys) if (x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h) return k.l;
+  return null;
+}
+function renderSecure(sec) {
+  const box = $('secure');
+  const key = JSON.stringify(sec || null);
+  if (key === secureKey) return;
+  secureKey = key; secureNow = sec; localDots = null;
+  if (!sec || sec.kind === 'lock') { box.hidden = true; box.innerHTML = ''; return; }
+  const pct = (v) => (v * 100).toFixed(3) + '%';
+  const msg = lockMessage(sec.message);
+  const warn = /^(Wrong|Too many)/.test(msg) ? ' warn' : '';
+  let html = '';
+  if (sec.kind === 'pin') {
+    html += '<div class="msg' + warn + '">' + (msg || 'Enter the code') +
+      '<small>Screen hidden by Android: keypad redrawn here. You can also type the code on your keyboard, then press Enter.</small></div>';
+    html += '<div class="dots">' + '•'.repeat(sec.dots || 0) + '</div>';
+    for (const k of sec.keys) {
+      const label = k.l === 'delete' ? 'Delete' : k.l === 'ok' ? 'OK' : k.l;
+      html += '<div class="key' + (k.l.length > 1 ? ' act' : '') + '" style="left:' + pct(k.x) + ';top:' + pct(k.y) +
+        ';width:' + pct(k.w) + ';height:' + pct(k.h) + '">' + label + '</div>';
+    }
+  } else {
+    const what = sec.kind === 'password' ? 'Type the password on your keyboard, then press Enter.' : 'The pattern can\'t be displayed: draw it from memory.';
+    html += '<div class="msg' + warn + '">' + (msg || 'Protected screen') + '<small>' + what + '</small></div>';
+  }
+  box.innerHTML = html; box.hidden = false;
+}
+function blocked(html) {
+  overlay.classList.remove('hide'); overlay.querySelector('.spin').style.display = 'none';
+  overlayText.innerHTML = html; pill.className = 'pill bad'; pill.textContent = 'Browser not supported';
+}
+
+// ---------- H.264 video decoded by the browser ----------
+function codecFromConfig(buf) {
+  for (let i = 0; i + 4 < buf.length; i++) {
+    if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1 && (buf[i + 3] & 0x1f) === 7) {
+      const h = (b) => b.toString(16).padStart(2, '0');
+      return 'avc1.' + h(buf[i + 4]) + h(buf[i + 5]) + h(buf[i + 6]);
+    }
+  }
+  return 'avc1.42e01f';
+}
+function makeDecoder() {
+  if (decoder && decoder.state !== 'closed') { try { decoder.close(); } catch (e) {} }
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      setVideoSize(frame.displayWidth, frame.displayHeight);
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close(); frames++;
+      if (needKey === 'pending') { needKey = false; render(); }
+    },
+    error: (e) => { console.warn('decoder', e); resetVideo(); },
+  });
+  decoder.configure({ codec: codecStr, optimizeForLatency: true });
+}
+function resetVideo() {
+  needKey = true; codecStr = '';
+  if (decoder && decoder.state !== 'closed') { try { decoder.close(); } catch (e) {} }
+  decoder = null; send({ t: 'keyframe' });
+}
+function onConfig(data) {
+  configData = data;
+  const c = codecFromConfig(data);
+  if (c !== codecStr || !decoder || decoder.state === 'closed') { codecStr = c; makeDecoder(); }
+}
+function onFrame(key, pts, data) {
+  if (!decoder || decoder.state !== 'configured') { if (key) needKey = true; return; }
+  if (needKey === true) { if (!key) return; needKey = 'pending'; }
+  if (decoder.decodeQueueSize > 6 && !key) { needKey = true; send({ t: 'keyframe' }); return; }
+  let payload = data;
+  if (key && configData) { payload = new Uint8Array(configData.length + data.length); payload.set(configData); payload.set(data, configData.length); }
+  try { decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: payload })); }
+  catch (e) { console.warn(e); resetVideo(); }
+}
+setInterval(() => {
+  const now = performance.now(), f = frames * 1000 / (now - lastFpsAt);
+  frames = 0; lastFpsAt = now;
+  $('fps').textContent = state.connected ? Math.round(f) + ' fps' : '';
+}, 1000);
+
+// ---------- link with the server ----------
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { needKey = true; render(); };
+  ws.onclose = () => { releaseAll(); render(); setTimeout(connect, 1500); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      const m = JSON.parse(ev.data);
+      if (m.t === 'state') {
+        const was = state.connected; state = m; leaveSelf(m);
+        if (m.width && m.height) setVideoSize(m.width, m.height);
+        if (!m.connected) { needKey = true; } else if (!was) { resetVideo(); }
+        render();
+      } else if (m.t === 'me') { selfId = m.id; leaveSelf(state); render(); }
+      else if (m.t === 'clipboard') { fromPhoneClipboard(m.text); }
+      else if (m.t === 'pair') { pairResult(m); }
+      return;
+    }
+    const b = new Uint8Array(ev.data);
+    if (b[0] === 1) onConfig(b.subarray(1));
+    else if (b[0] === 2) {
+      let pts = 0; for (let i = 2; i < 10; i++) pts = pts * 256 + b[i];
+      onFrame(b[1] === 1, pts, b.subarray(10));
+    }
+  };
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) resetVideo(); });
+
+// ---------- several phones: choice and pairing ----------
+$('phoneSel').addEventListener('change', (e) => { needKey = true; send({ t: 'select', id: e.target.value }); });
+const dlg = $('addDlg'), fMsg = $('fMsg');
+function setMsg(text, cls = '') { fMsg.textContent = text; fMsg.className = 'fmsg ' + cls; }
+$('addBtn').addEventListener('click', () => {
+  $('addForm').reset(); $('lConnect').hidden = true; $('lCode').hidden = false; $('lAddr').hidden = false;
+  setMsg(''); $('fOk').disabled = false; $('fOk').textContent = 'Pair';
+  const cur = (state.phones || []).find(p => p.id === state.selected);
+  $('forgetBtn').hidden = !cur; if (cur) $('forgetBtn').textContent = 'Remove ' + cur.name;
+  dlg.showModal();
+  // showModal focuses the first field: on a touch screen the keyboard would hide the steps to read
+  if (coarse()) dlg.focus(); else $('fCode').focus();
+});
+const coarse = () => matchMedia('(pointer:coarse)').matches;
+// Enter in the code field moves to the address instead of submitting an incomplete form
+$('fCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('fAddr').focus(); } });
+// the Android numeric keypad does not always have a colon: space, comma, dash or dot before the port count as one
+function normAddr(v) {
+  v = v.trim().replace(/\s+/g, ' ');
+  let m = v.match(/^(\d{1,3}(?:\.\d{1,3}){3})\s*[^\d.]\s*(\d{1,5})$/) || v.match(/^(\d{1,3}(?:\.\d{1,3}){3})\.(\d{1,5})$/);
+  return m ? m[1] + ':' + m[2] : v;
+}
+$('fCancel').addEventListener('click', () => dlg.close());
+$('forgetBtn').addEventListener('click', () => {
+  const cur = (state.phones || []).find(p => p.id === state.selected);
+  if (!cur) return;
+  if ($('forgetBtn').dataset.armed !== cur.id) {
+    $('forgetBtn').dataset.armed = cur.id; $('forgetBtn').textContent = 'Confirm: remove ' + cur.name; return;
+  }
+  delete $('forgetBtn').dataset.armed;
+  send({ t: 'forget', id: cur.id }); dlg.close(); toast(cur.name + ' removed from the list');
+});
+$('addForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = $('fCode').value.replace(/\D/g, ''), addr = normAddr($('fAddr').value), connect = normAddr($('fConnect').value);
+  const needConnect = !$('lConnect').hidden;
+  if (!needConnect && code.length !== 6) { setMsg('The code is 6 digits long.', 'bad'); $('fCode').focus(); return; }
+  if (!needConnect && !/^[\d.]+:\d+$/.test(addr)) { setMsg('Expected address format: 192.0.2.35:37123.', 'bad'); $('fAddr').focus(); return; }
+  if (needConnect && !/^[\d.]+:\d+$/.test(connect)) { setMsg('Expected address format: 192.0.2.35:41235.', 'bad'); $('fConnect').focus(); return; }
+  if (!ws || ws.readyState !== 1) { setMsg('Can\'t reach the server, try again in a moment.', 'bad'); return; }
+  send({ t: 'pair', code: needConnect ? '' : code, addr, connect, name: $('fName').value.trim() });
+  $('fOk').disabled = true; $('fOk').textContent = 'Pairing…'; setMsg('Pairing, this takes a few seconds…');
+});
+function pairResult(m) {
+  $('fOk').disabled = false; $('fOk').textContent = 'Pair';
+  if (m.ok) { setMsg(m.msg, 'ok'); toast(m.msg); setTimeout(() => dlg.close(), 900); return; }
+  setMsg(m.msg, m.need_connect ? '' : 'bad');   // "Paired, now enter..." is a step, not an error
+  if (m.need_connect) {
+    $('lCode').hidden = true; $('lAddr').hidden = true; $('lConnect').hidden = false;
+    $('fOk').textContent = 'Connect'; $('fConnect').focus();
+  }
+}
+
+// ---------- pointer: mouse, pen, touch screen (multi-touch) ----------
+const MOUSE_ID = -2, PINCH_ID = -3;
+const active = new Map();   // pointerId du navigateur -> { id, pinch }
+let touchSlots = [];
+function norm(e) {
+  const r = canvas.getBoundingClientRect();
+  return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
+}
+function touch(a, id, x, y) { send({ t: 'touch', a, id, x, y }); }
+function slotFor(pid) { let i = touchSlots.indexOf(pid); if (i < 0) { i = touchSlots.indexOf(null); if (i < 0) i = touchSlots.length; touchSlots[i] = pid; } return i; }
+
+canvas.addEventListener('pointerdown', (e) => {
+  // keyboard open (Keyboard button): it stays open while the screen is touched (next field, cursor...)
+  if (document.activeElement !== proxy) canvas.focus({ preventScroll: true }); else proxyCut();
+  if (e.pointerType === 'mouse' && e.button === 2) { e.preventDefault(); send({ t: 'cmd', c: 'back_or_wake' }); return; }
+  if (e.pointerType === 'mouse' && e.button === 1) { e.preventDefault(); send({ t: 'cmd', c: 'home' }); return; }
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  const id = e.pointerType === 'touch' ? slotFor(e.pointerId) : MOUSE_ID;
+  const pinch = e.pointerType !== 'touch' && (e.ctrlKey || e.metaKey);
+  active.set(e.pointerId, { id, pinch });
+  const [x, y] = norm(e);
+  touch(0, id, x, y);
+  if (pinch) touch(0, PINCH_ID, 1 - x, 1 - y);
+});
+canvas.addEventListener('pointermove', (e) => {
+  const p = active.get(e.pointerId); if (!p) return;
+  const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  for (const ce of (evs.length ? evs : [e])) {
+    const [x, y] = norm(ce);
+    touch(2, p.id, x, y);
+    if (p.pinch) touch(2, PINCH_ID, 1 - x, 1 - y);
+  }
+});
+function up(e, action = 1) {
+  const p = active.get(e.pointerId); if (!p) return;
+  active.delete(e.pointerId);
+  const [x, y] = norm(e);
+  if (action === 1) { const l = pinKeyAt(x, y); if (l) pinInput(l === 'delete' ? 'delete' : l === 'ok' ? 'ok' : 'digit'); }
+  touch(action, p.id, x, y);
+  if (p.pinch) touch(action, PINCH_ID, 1 - x, 1 - y);
+  if (e.pointerType === 'touch') touchSlots[touchSlots.indexOf(e.pointerId)] = null;
+}
+canvas.addEventListener('pointerup', (e) => up(e));
+canvas.addEventListener('pointercancel', (e) => up(e));
+canvas.addEventListener('lostpointercapture', (e) => up(e));
+function releaseAll() {
+  for (const [pid, p] of active) { send({ t: 'touch', a: 1, id: p.id, x: .5, y: .5 }); if (p.pinch) send({ t: 'touch', a: 1, id: PINCH_ID, x: .5, y: .5 }); }
+  active.clear(); touchSlots = [];
+}
+window.addEventListener('blur', releaseAll);
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('auxclick', (e) => e.preventDefault());
+
+// wheel: grouped per frame so the phone is not flooded
+let wheel = null;
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const k = e.deltaMode === 1 ? 1 / 3 : e.deltaMode === 2 ? 3 : 1 / 100;
+  const [x, y] = norm(e);
+  if (!wheel) { wheel = { x, y, h: 0, v: 0 }; requestAnimationFrame(() => { const w = wheel; wheel = null; send({ t: 'scroll', x: w.x, y: w.y, h: w.h, v: w.v }); }); }
+  wheel.x = x; wheel.y = y; wheel.h += -e.deltaX * k; wheel.v += -e.deltaY * k;
+}, { passive: false });
+
+// ---------- keyboard ----------
+const META = { shift: 0x41, ctrl: 0x3000, alt: 0x12, meta: 0x30000 };
+const SPECIAL = { Enter: 66, NumpadEnter: 66, Backspace: 67, Delete: 112, Tab: 61, ArrowUp: 19, ArrowDown: 20,
+  ArrowLeft: 21, ArrowRight: 22, Home: 122, End: 123, PageUp: 92, PageDown: 93, Insert: 124 };
+function keycodeOf(e) {
+  const code = e.code;
+  // the printed letter (AZERTY: Ctrl+A must stay Ctrl+A), not the physical position of the key
+  if (/^[a-z]$/i.test(e.key)) return 29 + e.key.toLowerCase().charCodeAt(0) - 97;
+  if (/^Key[A-Z]$/.test(code)) return 29 + code.charCodeAt(3) - 65;
+  if (/^Digit[0-9]$/.test(code)) return 7 + (+code[5]);
+  if (code === 'Space') return 62;
+  return SPECIAL[code];
+}
+function metaOf(e) { return (e.shiftKey ? META.shift : 0) | (e.ctrlKey ? META.ctrl : 0) | (e.altKey ? META.alt : 0) | (e.metaKey ? META.meta : 0); }
+document.addEventListener('keydown', (e) => {
+  if (document.activeElement !== canvas) return;
+  if (e.code === 'Escape') { e.preventDefault(); send({ t: 'cmd', c: 'back' }); return; }
+  const altgr = e.getModifierState && e.getModifierState('AltGraph');   // @ # and the like: text, not a shortcut
+  const mod = !altgr && (e.ctrlKey || e.metaKey || e.altKey);
+  const lk = e.key.toLowerCase();
+  if (mod && lk === 'v') return;                       // let the paste event through
+  if (mod && (['r', 'l', 't', 'w'].includes(lk) || /^F\d+$/.test(e.code))) return;  // browser shortcuts
+  if (!mod && e.code === 'Backspace') pinInput('delete');
+  if (!mod && (e.code === 'Enter' || e.code === 'NumpadEnter')) pinInput('ok');
+  if (!mod && /^[0-9]$/.test(e.key)) pinInput('digit');
+  if (mod || SPECIAL[e.code]) {
+    const k = keycodeOf(e); if (k === undefined) return;
+    e.preventDefault(); send({ t: 'key', k, m: metaOf(e) }); return;
+  }
+  if (e.key.length === 1) { e.preventDefault(); send({ t: 'text', s: e.key }); }
+});
+document.addEventListener('paste', (e) => {
+  const txt = e.clipboardData && e.clipboardData.getData('text');
+  if (!txt || (document.activeElement !== canvas && document.activeElement !== $('kbdproxy'))) return;
+  e.preventDefault(); send({ t: 'paste', s: txt }); toast('Pasted on the phone');
+});
+canvas.addEventListener('focus', () => phone.classList.add('kbd'));
+canvas.addEventListener('blur', () => phone.classList.remove('kbd'));
+
+// touch screen keyboard (Android, iPhone, tablet). Gboard composes words (text in progress, corrections,
+// suggestions): those inputs cannot be cancelled and do not arrive as "insertText". So the content of the hidden
+// field is compared on each input: added letters are sent, removed letters become Backspace (same method as noVNC).
+// The field holds PRE (spaces) + typed text, cursor at the end, so Backspace always has something to remove; a cursor
+// moved back (Gboard space bar) is sent as arrow keys. Nothing after the cursor (empty POST): Gboard reads what
+// follows to place its spaces after a suggestion, and invisible text there would mislead it.
+// The comparison is per visible character: a multi code point emoji is sent and erased in one go, as on Android.
+const proxy = $('kbdproxy'), PRE = '        ', POST = '';
+const seg = window.Intl && Intl.Segmenter ? new Intl.Segmenter() : null;
+const chars = (t) => seg ? Array.from(seg.segment(t), (x) => x.segment) : Array.from(t);
+let proxyLast = PRE + POST, composing = false;
+const proxyHome = () => proxy.value.length - POST.length;
+function proxyReset() { proxy.value = PRE + POST; proxy.setSelectionRange(PRE.length, PRE.length); proxyLast = proxy.value; }
+function sendTyped(txt) {
+  txt.split('\n').forEach((part, i) => { if (i) send({ t: 'key', k: 66, m: 0 }); if (part) send({ t: 'text', s: part }); });
+}
+function proxyInput() {
+  const v = proxy.value, a = chars(proxyLast), b = chars(v), tail = chars(POST).length;
+  let p = 0, s = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  while (s < tail && s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  for (let i = p; i < a.length - s; i++) send({ t: 'key', k: 67, m: 0 });
+  sendTyped(b.slice(p, b.length - s).join(''));
+  proxyLast = v;
+  if (!composing && (!v.endsWith(POST) || v.length < POST.length + 2 || v.length > 80 || v.includes('\n'))) proxyReset();
+}
+// word being typed then a tap on the screen or a button: it was already sent, a Gboard correction must not erase elsewhere
+function proxyCut() {   // reset only if there is something to forget (otherwise the keyboard may flicker)
+  if (document.activeElement === proxy && (composing || proxy.value !== PRE + POST)) { composing = false; proxyReset(); }
+}
+function proxyCaret() {
+  if (document.activeElement !== proxy || composing) return;
+  const home = proxyHome(), a = proxy.selectionStart, b = proxy.selectionEnd;
+  if (a === home && b === home) return;
+  if (a === b) {
+    const n = chars(proxy.value.slice(Math.min(a, home), Math.max(a, home))).length;
+    for (let i = 0; i < n; i++) send({ t: 'key', k: a < home ? 21 : 22, m: 0 });
+  }
+  proxy.setSelectionRange(home, home);   // a selection (Select all) is cancelled, nothing is sent
+}
+document.addEventListener('selectionchange', proxyCaret);
+proxy.addEventListener('selectionchange', proxyCaret);
+proxy.addEventListener('input', proxyInput);
+proxy.addEventListener('compositionstart', () => { composing = true; });
+proxy.addEventListener('compositionend', () => { composing = false; setTimeout(proxyInput, 0); });
+proxy.addEventListener('keydown', (e) => {   // keys without text (arrows of a Bluetooth keyboard, Escape)
+  const k = { ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Tab: 61, Escape: 4 }[e.key];
+  if (k && !e.isComposing) { e.preventDefault(); send({ t: 'key', k, m: 0 }); }
+});
+const kbdBtn = $('kbdBtn');
+proxy.addEventListener('focus', () => { proxyReset(); kbdBtn.classList.add('on'); phone.classList.remove('kbd'); });
+proxy.addEventListener('blur', () => { kbdBtn.classList.remove('on'); composing = false; });
+// the button always reopens the keyboard: closed with Android's back gesture, the field keeps focus without one
+kbdBtn.addEventListener('click', () => { proxy.blur(); proxy.focus({ preventScroll: true }); });
+// keyboard closed (the page gets its height back): the hidden field drops focus, the button turns off
+let kbdTallH = innerHeight, kbdW = innerWidth, kbdShort = false;
+addEventListener('resize', () => {
+  if (Math.abs(innerWidth - kbdW) > 80) kbdTallH = innerHeight;   // rotation: new reference height
+  kbdW = innerWidth;
+  const short = innerHeight < kbdTallH - 120;
+  if (kbdShort && !short && document.activeElement === proxy) proxy.blur();
+  kbdShort = short; kbdTallH = Math.max(kbdTallH, innerHeight);
+});
+
+// ---------- clipboard ----------
+let lastClip = '';
+function fromPhoneClipboard(text) {
+  if (!text || text === lastClip) return;
+  lastClip = text;
+  if (navigator.clipboard && document.hasFocus()) {
+    navigator.clipboard.writeText(text).then(() => toast('Text copied from the phone'), () => {});
+  }
+}
+$('pasteBtn').addEventListener('click', async () => {
+  try {
+    const txt = await navigator.clipboard.readText();
+    if (txt) { send({ t: 'paste', s: txt }); toast('Pasted on the phone'); } else toast('Nothing to paste');
+  } catch (e) { toast('Clipboard access denied: use Ctrl+V on the screen'); }
+});
+
+// ---------- buttons ----------
+document.querySelectorAll('.tool').forEach(b => b.addEventListener('mousedown', (e) => e.preventDefault()));
+// More (on a phone): the other buttons in a bottom sheet; a tap outside closes it without touching the phone
+const more = $('more');
+$('moreBtn').addEventListener('click', () => {
+  if (more.open) { more.close(); return; }
+  if (document.activeElement === proxy) proxy.blur();   // otherwise closing would give focus back to the field and reopen the keyboard
+  more.showModal(); more.focus();   // the sheet itself, not a focus ring on its first button
+});
+more.addEventListener('click', (e) => {
+  const r = more.getBoundingClientRect();
+  if (e.target === more && (e.clientY < r.top || e.clientX < r.left || e.clientX > r.right)) { more.close(); return; }
+  const b = e.target.closest('.tool');
+  if (b && !['volup', 'voldown'].includes(b.dataset.cmd)) setTimeout(() => more.close(), 120);   // volume takes several presses
+});
+matchMedia('(max-width:720px)').addEventListener('change', (q) => { if (!q.matches && more.open) more.close(); });
+document.querySelectorAll('[data-cmd]').forEach(b => b.addEventListener('click', () => { proxyCut(); send({ t: 'cmd', c: b.dataset.cmd }); }));
+$('screenBtn').addEventListener('click', () => {
+  const off = !state.screen_off; send({ t: 'cmd', c: 'screen', off });
+  toast(off ? 'Phone screen off, you can still control it here' : 'Phone screen back on');
+});
+$('fullBtn').addEventListener('click', () => {
+  if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {});
+});
+
+// ---------- install as an app ----------
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+let installEvt = null;
+const installBtn = $('installBtn');
+if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; installBtn.hidden = false; });
+window.addEventListener('appinstalled', () => { installBtn.hidden = true; toast('App installed'); });
+const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (ios && !standalone) installBtn.hidden = false;
+installBtn.addEventListener('click', async () => {
+  if (installEvt) { installEvt.prompt(); await installEvt.userChoice; installEvt = null; installBtn.hidden = true; }
+  else if (ios) toast('On iPhone: tap the Share button, then "Add to Home Screen"', 5000);
+});
+
+// ---------- start ----------
+fit();
+if (!window.isSecureContext) {
+  const url = '__PUBLIC_URL__';
+  blocked('This page must be opened over HTTPS (or on localhost) to show the video.<br><a href="' + url + '">' + url + '</a>');
+} else if (!('VideoDecoder' in window)) {
+  blocked('This browser can\'t decode the video.<br>Open the page in an up-to-date Chrome, Brave, Edge, Safari or Firefox.');
+} else {
+  connect(); render();
+}
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    main()

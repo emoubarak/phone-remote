@@ -1,0 +1,74 @@
+# phone-remote
+
+Control your Android phones from a web browser, for people who want to reach a phone plugged into (or on the network of) another computer.
+
+One Python file runs the server and contains the page. It pushes the [scrcpy](https://github.com/Genymobile/scrcpy) server to the phone with adb, forwards the H.264 stream over a WebSocket, and the browser decodes it with WebCodecs.
+
+## Features
+
+- Touch, drag, long press, multi-touch, wheel scroll, Ctrl+drag pinch
+- Physical keyboard and on-screen keyboard input, clipboard in both directions
+- Back, Home, Apps, notifications, quick settings, volume, lock, rotate, screen off
+- Android hides the PIN screen from capture (it shows black). The page reads the keypad layout with `uiautomator` and draws it again on top
+- Several phones: pick one from a menu, pair a new one with the wireless debugging code
+- Reconnects on its own; re-enables adb over TCP port 5555 when wireless debugging comes back after a phone restart
+- Installable as a web app
+
+## Requirements
+
+- Linux, Python 3 with `websockets` (tested with Python 3.14 and websockets 17.4)
+- `adb` (package `android-tools` or `adb`)
+- An Android phone with USB debugging or wireless debugging (Android 11+) enabled
+- A browser with `VideoDecoder` (WebCodecs)
+- Optional: Tailscale, to reach the page and the phones from other machines
+
+## Install and use
+
+```sh
+pip install websockets
+./phone-remote                 # then open http://127.0.0.1:8460
+./phone-remote status          # from a second terminal
+./phone-remote pair 123456 --wifi IP:PORT   # code and address shown by the phone
+```
+
+The scrcpy server (version 5.0.1) is downloaded from the scrcpy GitHub releases on first connection, into `~/.local/share/phone-remote/`.
+
+`./phone-remote install` writes a systemd user service and, if `tailscale` is installed, runs `tailscale serve` on ports 8460 and 8461.
+
+WebCodecs needs a secure context, so from another machine the page must be served over HTTPS. Use Tailscale, or your own reverse proxy and pass its address with `--public-url` (or `PHONE_REMOTE_URL`). Read "Security" first.
+
+Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size`, `--linger`, `--https-port`.
+
+## Security
+
+- **There is no login.** Anyone who can open the page controls the phone, including its unlock screen. The server listens on 127.0.0.1 only; anything that exposes it (Tailscale, a proxy) must restrict who can reach it.
+- The server rejects unknown `Host` names and cross-origin WebSockets.
+- adb TCP mode (port 5555) stays on until the phone restarts. Devices on the same network can try to connect; Android still asks to authorise unknown keys.
+- The scrcpy server is downloaded over HTTPS without a checksum.
+
+## Tests
+
+```sh
+python3 -m unittest -v test_wireless_bare_name
+```
+
+adb is mocked: the tests cover how wireless connections are recognised, that the device loop survives an adb failure, and the `Host` check. They do not cover video, input or a real phone.
+
+## Design choices
+
+- **WebCodecs, no transcoding.** The phone already encodes H.264; the computer only relays packets. The cost is the HTTPS requirement and a browser with `VideoDecoder`.
+- **Slow viewers drop, they do not queue.** Each page has its own bounded queue; when it fills, it is emptied and a new keyframe is requested.
+- **The phone is used only while someone watches.** The session stops 30 seconds (`--linger`) after the last page closes.
+- **Single file.** Server, page, icons and service worker are in `phone-remote`, so copying one file installs it. The file is long as a result.
+
+## Known limits
+
+- No audio
+- Pattern unlock cannot be drawn on top (draw it from memory); PIN keypad detection depends on the Android lock screen layout
+- Lock screen messages are recognised in English and French only
+- One phone streams at a time, shared by all open pages
+- `install` expects systemd
+
+## License
+
+MIT. The scrcpy server is a separate program (Apache 2.0), downloaded at run time and not included here.
