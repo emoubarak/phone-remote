@@ -48,6 +48,10 @@ try:
     from websockets.http11 import Response
     from websockets.sync.server import serve
 except ImportError:            # --help, doctor, config and install work without it; serving does not
+    _venv = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".venv")
+    _python = os.path.join(_venv, "bin", "python")      # made by `uv sync`
+    if __name__ == "__main__" and os.path.realpath(sys.prefix) != os.path.realpath(_venv) and os.access(_python, os.X_OK):
+        os.execv(_python, [_python, os.path.realpath(__file__), *sys.argv[1:]])
     Headers = Response = serve = None
 
     class ConnectionClosed(Exception):
@@ -1444,7 +1448,7 @@ def doctor(args):
     results = [("ok" if sys.version_info >= (3, 11) else "failure", "python",
                 f"{sys.version_info.major}.{sys.version_info.minor}")]
     results.append(("ok", "websockets", "installed") if serve else
-                   ("failure", "websockets", "not installed for this Python: pip install websockets"))
+                   ("failure", "websockets", "not installed for this Python: pip install websockets, or uv sync in the clone"))
     try:
         load_config()
         results.append(("ok", "config", config_path() if os.path.exists(config_path()) else "defaults (no file)"))
