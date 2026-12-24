@@ -15,6 +15,20 @@ One Python file runs the server and contains the page. It pushes the [scrcpy](ht
 - Installable as a web app
 - Optional: embeddable in a dashboard of yours that sets its theme (`HUB_ORIGIN`)
 
+## Scope
+
+- Owns: showing and controlling your Android phones in a web page.
+- Does not: stream audio, control iPhones, authenticate users, or expose itself beyond 127.0.0.1 on its own.
+- Works with Tailscale if installed: `install` sets up `tailscale serve`. Without it, use the page locally or put your own authenticated HTTPS proxy in front.
+- Works inside a dashboard frame when `HUB_ORIGIN` is set.
+
+## Data sources
+
+External pages checked 2026-12-24.
+
+- Screen, input, clipboard and keypad layout: your phone, through [adb](https://developer.android.com/tools/adb) and the [scrcpy](https://github.com/Genymobile/scrcpy) server.
+- The scrcpy server itself: downloaded from its GitHub releases on first connection. No other external data.
+
 ## Requirements
 
 - Linux, Python 3 with `websockets` (tested with Python 3.14 and websockets 17.4)
