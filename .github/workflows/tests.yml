@@ -9,4 +9,4 @@ jobs:
         with:
           python-version: "3.x"
       - run: pip install websockets
-      - run: python -m unittest -v test_wireless_bare_name
+      - run: python -m unittest -v

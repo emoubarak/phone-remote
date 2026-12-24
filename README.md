@@ -13,6 +13,7 @@ One Python file runs the server and contains the page. It pushes the [scrcpy](ht
 - Several phones: pick one from a menu, pair a new one with the wireless debugging code
 - Reconnects on its own; re-enables adb over TCP port 5555 when wireless debugging comes back after a phone restart
 - Installable as a web app
+- Optional: embeddable in a dashboard of yours that sets its theme (`HUB_ORIGIN`)
 
 ## Requirements
 
@@ -37,6 +38,10 @@ The scrcpy server (version 5.0.1) is downloaded from the scrcpy GitHub releases 
 
 WebCodecs needs a secure context, so from another machine the page must be served over HTTPS. Use Tailscale, or your own reverse proxy and pass its address with `--public-url` (or `PHONE_REMOTE_URL`). Read "Security" first.
 
+If the page is also reached under other host names (a second reverse proxy, a per-app Tailscale name), list them with `--allow-host` or `PHONE_REMOTE_HOSTS` (comma separated). Other names are redirected to the public address.
+
+To show the page inside a dashboard, set `HUB_ORIGIN` to the dashboard's origin (for example `https://dash.example.com`; several are separated by spaces). Framed, the page then hides its title and install button, sends `{hub: "ready"}` to the parent and applies `{hub: "theme", theme: "light" | "dark" | null}` messages from that origin. Unset, nothing changes.
+
 Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size`, `--linger`, `--https-port`.
 
 ## Security
@@ -49,7 +54,7 @@ Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size
 ## Tests
 
 ```sh
-python3 -m unittest -v test_wireless_bare_name
+python3 -m unittest -v
 ```
 
 adb is mocked: the tests cover how wireless connections are recognised, that the device loop survives an adb failure, and the `Host` check. They do not cover video, input or a real phone.

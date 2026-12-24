@@ -1192,7 +1192,7 @@ def process_request(connection, request):
     # The short http://<machine>:PORT address is redirected to the HTTPS page, the only one that can decode video.
     host = urllib.parse.urlsplit("//" + request.headers.get("Host", "")).hostname or ""
     url = page_url()
-    if host not in ("127.0.0.1", "localhost", "::1") and host != urllib.parse.urlsplit(url).hostname:
+    if host not in ("127.0.0.1", "localhost", "::1", *PAGE["hosts"]) and host != urllib.parse.urlsplit(url).hostname:
         if not url:
             return http_response(403, "text/plain; charset=utf-8", "Unknown host")
         headers = Headers([("Location", url + request.path), ("Content-Length", "0"),
@@ -1233,7 +1233,18 @@ def tailnet_url(port):
     return ""
 
 
-PAGE = {"html": "", "https": "", "port": 8461, "public": ""}
+PAGE = {"html": "", "https": "", "port": 8461, "public": "", "hosts": (), "hubs": []}
+
+
+def hub_origins(value):
+    """Origins of the dashboards allowed to frame the page and set its theme (HUB_ORIGIN, space or comma
+    separated). Anything that is not a bare http(s) origin is dropped."""
+    return [o.rstrip("/") for o in re.split(r"[\s,]+", value or "")
+            if re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]+/?", o)]
+
+
+def render_page(url):
+    return HTML.replace("__PUBLIC_URL__", url).replace("__HUB_ORIGINS__", json.dumps(PAGE["hubs"]))
 
 
 def page_url():
@@ -1242,13 +1253,15 @@ def page_url():
     if not PAGE["https"]:
         PAGE["https"] = PAGE["public"] or tailnet_url(PAGE["port"])
     if PAGE["https"] or not PAGE["html"]:
-        PAGE["html"] = HTML.replace("__PUBLIC_URL__", PAGE["https"] or f"http://127.0.0.1:{PAGE['local']}")
+        PAGE["html"] = render_page(PAGE["https"] or f"http://127.0.0.1:{PAGE['local']}")
     return PAGE["https"]
 
 
 def run_server(args):
     PAGE["port"], PAGE["local"] = args.https_port, args.port
     PAGE["public"] = (args.public_url or "").rstrip("/")
+    PAGE["hosts"] = tuple(h.lower() for h in re.split(r"[\s,]+", args.allow_host or "") if h)
+    PAGE["hubs"] = hub_origins(os.environ.get("HUB_ORIGIN"))
     page_url()
     threading.Thread(target=manager, args=(args,), daemon=True).start()
     threading.Thread(target=phones_watcher, daemon=True).start()
@@ -1334,6 +1347,8 @@ def main():
                     help="HTTPS port on the tailnet (default: --port + 1)")
     ap.add_argument("--public-url", default=os.environ.get("PHONE_REMOTE_URL"),
                     help="HTTPS address of a reverse proxy in front of the server (env PHONE_REMOTE_URL)")
+    ap.add_argument("--allow-host", default=os.environ.get("PHONE_REMOTE_HOSTS"),
+                    help="other host names the page is served under, comma separated (env PHONE_REMOTE_HOSTS)")
     args = ap.parse_args()
     args.https_port = args.https_port or args.port + 1
     if args.command == "install":
@@ -1411,13 +1426,21 @@ HTML = r"""<!doctype html>
 --shadow:0 1px 2px rgba(0,0,0,.04),0 2px 12px rgba(0,0,0,.05);--shadow2:0 2px 6px rgba(0,0,0,.06),0 18px 48px rgba(0,0,0,.14);
 --ok:#248a3d;--okb:rgba(52,199,89,.14);--warn:#c45f00;--warnb:rgba(255,149,0,.16);--bad:#d70015;--badb:rgba(255,59,48,.12);
 --idle:#6e6e73;--idleb:rgba(118,118,128,.12);--bezel:#1d1d1f}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
 --bg:#000;--zone:rgba(118,118,128,.16);--bg2:rgba(118,118,128,.24);--card:#1c1c1e;
 --fg:#f5f5f7;--mut:#98989d;--line2:rgba(255,255,255,.14);
 --acc:#0a84ff;--accsoft:rgba(10,132,255,.2);
 --shadow:0 0 0 .5px rgba(255,255,255,.06),0 2px 12px rgba(0,0,0,.4);--shadow2:0 0 0 .5px rgba(255,255,255,.1),0 20px 50px rgba(0,0,0,.7);
 --ok:#30d158;--okb:rgba(48,209,88,.16);--warn:#ff9f0a;--warnb:rgba(255,159,10,.18);--bad:#ff453a;--badb:rgba(255,69,58,.18);
 --idle:#98989d;--idleb:rgba(118,118,128,.24);--bezel:#2c2c2e}}
+/* theme set by an embedding dashboard: same palette as above */
+:root[data-theme=dark]{color-scheme:dark;
+--bg:#000;--zone:rgba(118,118,128,.16);--bg2:rgba(118,118,128,.24);--card:#1c1c1e;
+--fg:#f5f5f7;--mut:#98989d;--line2:rgba(255,255,255,.14);
+--acc:#0a84ff;--accsoft:rgba(10,132,255,.2);
+--shadow:0 0 0 .5px rgba(255,255,255,.06),0 2px 12px rgba(0,0,0,.4);--shadow2:0 0 0 .5px rgba(255,255,255,.1),0 20px 50px rgba(0,0,0,.7);
+--ok:#30d158;--okb:rgba(48,209,88,.16);--warn:#ff9f0a;--warnb:rgba(255,159,10,.18);--bad:#ff453a;--badb:rgba(255,69,58,.18);
+--idle:#98989d;--idleb:rgba(118,118,128,.24);--bezel:#2c2c2e}
 *{box-sizing:border-box}
 html,body{height:100%;overscroll-behavior:none}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.47 var(--font);letter-spacing:-.011em;height:100dvh;
@@ -1566,7 +1589,19 @@ footer details p{position:absolute;bottom:100%;left:50%;transform:translateX(-50
   footer{display:none}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* framed by a dashboard: it already shows the app's name */
+.in-hub header h1,.in-hub #installBtn{display:none}
 </style>
+<script>
+// Framed by a dashboard listed in HUB_ORIGIN: class in-hub, and the dashboard's theme (never saved).
+// No HUB_ORIGIN: nothing happens.
+(()=>{const HUBS=__HUB_ORIGINS__,root=document.documentElement;
+if(!HUBS.length||window.top===window)return;
+root.classList.add('in-hub');
+addEventListener('message',e=>{if(!HUBS.includes(e.origin)||!e.data||e.data.hub!=='theme')return;
+  if(e.data.theme==='light'||e.data.theme==='dark')root.dataset.theme=e.data.theme;else delete root.dataset.theme});
+for(const o of HUBS)parent.postMessage({hub:'ready'},o)})();
+</script>
 </head>
 <body>
 <header>
