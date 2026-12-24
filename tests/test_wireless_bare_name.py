@@ -86,8 +86,7 @@ class Manager(unittest.TestCase):
                 self.states.append(kw)
 
         hub = FakeHub()
-        reached = threading.Event()
-        finds = []
+        sessions, finds = [], []
 
         def find_device(wanted=None, args=None):
             finds.append(1)
@@ -96,8 +95,10 @@ class Manager(unittest.TestCase):
             return BARE, None
 
         def run_session(serial, args):
-            reached.set()
-            raise RuntimeError("session over")
+            sessions.append(serial)
+            if len(sessions) == 1:
+                raise RuntimeError("session over")
+            raise SystemExit   # ends the thread: left running, it would meet the real adb once the mocks are gone
 
         with mock.patch.object(pr, "HUB", hub), \
              mock.patch.object(pr, "find_device", find_device), \
@@ -107,8 +108,9 @@ class Manager(unittest.TestCase):
              mock.patch.object(pr.time, "sleep"):
             t = threading.Thread(target=pr.manager, args=(types.SimpleNamespace(device=None),), daemon=True)
             t.start()
-            self.assertTrue(reached.wait(10), "manager stopped after the adb failure")
-            self.assertTrue(t.is_alive(), "the manager thread died")
+            t.join(10)
+            self.assertFalse(t.is_alive(), "the manager never reached a second session")
+        self.assertEqual(sessions, [BARE, BARE])   # it survived the adb failure, then a failed session
 
 
 class HostCheck(unittest.TestCase):
