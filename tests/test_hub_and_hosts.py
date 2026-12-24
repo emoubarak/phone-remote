@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-loader = importlib.machinery.SourceFileLoader("phone_remote_hub", str(Path(__file__).with_name("phone-remote")))
+loader = importlib.machinery.SourceFileLoader("phone_remote_hub", str(Path(__file__).resolve().parent.parent / "phone-remote"))
 pr = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(pr)
 

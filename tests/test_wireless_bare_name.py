@@ -12,7 +12,7 @@ from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_loader(
-    "phone_remote", SourceFileLoader("phone_remote", os.path.join(HERE, "phone-remote")))
+    "phone_remote", SourceFileLoader("phone_remote", os.path.join(HERE, "..", "phone-remote")))
 pr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pr)
 

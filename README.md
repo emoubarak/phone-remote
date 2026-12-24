@@ -23,18 +23,26 @@ One Python file runs the server and contains the page. It pushes the [scrcpy](ht
 - A browser with `VideoDecoder` (WebCodecs)
 - Optional: Tailscale, to reach the page and the phones from other machines
 
-## Install and use
+## Install
 
 ```sh
-pip install websockets
-./phone-remote                 # then open http://127.0.0.1:8460
+pip install websockets            # or: uv sync
+ln -s "$PWD/phone-remote" ~/.local/bin/phone-remote
+phone-remote doctor
+phone-remote install --enable     # user service on http://127.0.0.1:8460
+```
+
+`phone-remote install` alone writes the config and the unit and starts nothing. With `--tailscale` (or `tailscale = true` in the config), `install --enable` also runs `tailscale serve` on ports 8460 and 8461. `phone-remote uninstall` removes the unit it wrote.
+
+## Use
+
+```sh
+./phone-remote                 # or `serve`, then open http://127.0.0.1:8460
 ./phone-remote status          # from a second terminal
 ./phone-remote pair 123456 --wifi IP:PORT   # code and address shown by the phone
 ```
 
 The scrcpy server (version 5.0.1) is downloaded from the scrcpy GitHub releases on first connection, into `~/.local/share/phone-remote/`.
-
-`./phone-remote install` writes a systemd user service and, if `tailscale` is installed, runs `tailscale serve` on ports 8460 and 8461.
 
 WebCodecs needs a secure context, so from another machine the page must be served over HTTPS. Use Tailscale, or your own reverse proxy and pass its address with `--public-url` (or `PHONE_REMOTE_URL`). Read "Security" first.
 
@@ -43,6 +51,10 @@ If the page is also reached under other host names (a second reverse proxy, a pe
 To show the page inside a dashboard, set `HUB_ORIGIN` to the dashboard's origin (for example `https://dash.example.com`; several are separated by spaces). Framed, the page then hides its title and install button, sends `{hub: "ready"}` to the parent and applies `{hub: "theme", theme: "light" | "dark" | null}` messages from that origin. Unset, nothing changes.
 
 Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size`, `--linger`, `--https-port`.
+
+## Configuration
+
+`~/.config/phone-remote/config.toml` (`PHONE_REMOTE_HOME` moves the folder, with `phones.json`; `PHONE_REMOTE_CONFIG` names the file). Keys: `port`, `https_port`, `fps`, `bitrate`, `max_size`, `linger`, `public_url`, `allow_host`, `hub_origin`, `tailscale`. Command line options win over environment variables, which win over the file.
 
 ## Security
 
@@ -54,9 +66,7 @@ Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size
 ## Scope
 
 - Owns: showing and controlling your Android phones in a web page.
-- Does not: stream audio, control iPhones, or authenticate users. The server listens on 127.0.0.1 only; `install` publishes it on your tailnet when Tailscale is installed.
-- Works with Tailscale if installed: `install` sets up `tailscale serve`, and phones on your tailnet are found with `tailscale status`. Without it, use the page locally or put your own authenticated HTTPS proxy in front.
-- Works inside a dashboard frame when `HUB_ORIGIN` is set.
+- Does not: stream audio, control iPhones, or authenticate users. The server listens on 127.0.0.1 only; `install --enable --tailscale` publishes it on your tailnet.
 
 ## Data sources
 
@@ -66,10 +76,15 @@ External pages checked 2026-12-24.
 - Phones on your tailnet (optional): `tailscale status` on this computer.
 - The scrcpy server itself: downloaded from its GitHub releases on first connection. No other external data.
 
+## Works with
+
+- Works with Tailscale if present: `install --enable --tailscale` sets up `tailscale serve`, and phones on your tailnet are found with `tailscale status`; without it, use the page locally or put your own authenticated HTTPS proxy in front.
+- Works inside a dashboard frame if `HUB_ORIGIN` is set; without it, the page stands alone.
+
 ## Tests
 
 ```sh
-python3 -m unittest -v
+python3 -m unittest discover -s tests -v
 ```
 
 adb is mocked: the tests cover how wireless connections are recognised, that the device loop survives an adb failure, and the `Host` check. They do not cover video, input or a real phone.

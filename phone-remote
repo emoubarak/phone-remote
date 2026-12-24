@@ -12,7 +12,7 @@ The phone is only used while a page is open: the session stops `--linger` second
 
 Usage:
   phone-remote                      # server in the foreground (port 8460, localhost only)
-  phone-remote install              # systemd user service, plus tailnet access when Tailscale is installed
+  phone-remote install --enable     # systemd user service (--tailscale: also publish it on your tailnet)
   phone-remote status               # connection state
   phone-remote pair 123456 [--wifi IP:PORT]   # pair a phone (code and address shown under the code)
   phone-remote --wifi 192.0.2.34          # explicit address (default: known phones)
@@ -25,6 +25,7 @@ Requirements: adb (android-tools), python3-websockets.
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -41,10 +42,16 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosed
-from websockets.http11 import Response
-from websockets.sync.server import serve
+try:
+    from websockets.datastructures import Headers
+    from websockets.exceptions import ConnectionClosed
+    from websockets.http11 import Response
+    from websockets.sync.server import serve
+except ImportError:            # --help, doctor, config and install work without it; serving does not
+    Headers = Response = serve = None
+
+    class ConnectionClosed(Exception):
+        pass
 
 SCRCPY_VERSION = "5.0.1"
 SERVER_JAR_URL = (
@@ -82,7 +89,9 @@ def adb(serial, *args, timeout=20):
 
 
 WIFI_PORT = 5555
-CONFIG_DIR = os.path.expanduser("~/.config/phone-remote")
+# PHONE_REMOTE_HOME moves the instance folder (config.toml, phones.json)
+CONFIG_DIR = os.path.expanduser(os.environ.get("PHONE_REMOTE_HOME") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or "~/.config", "phone-remote"))
 PHONES_FILE = os.path.join(CONFIG_DIR, "phones.json")
 REG_LOCK = threading.Lock()
 _IDENTITY = {}  # adb connection -> (hardware serial number, name)
@@ -1261,7 +1270,7 @@ def run_server(args):
     PAGE["port"], PAGE["local"] = args.https_port, args.port
     PAGE["public"] = (args.public_url or "").rstrip("/")
     PAGE["hosts"] = tuple(h.lower() for h in re.split(r"[\s,]+", args.allow_host or "") if h)
-    PAGE["hubs"] = hub_origins(os.environ.get("HUB_ORIGIN"))
+    PAGE["hubs"] = hub_origins(args.hub_origin)
     page_url()
     threading.Thread(target=manager, args=(args,), daemon=True).start()
     threading.Thread(target=phones_watcher, daemon=True).start()
@@ -1283,39 +1292,183 @@ def run_server(args):
 # Installation and status
 
 
+# Common verbs (the convention of saddlery, copied and adapted: this file stays self contained).
+
+CONFIG_TEMPLATE = """# phone-remote configuration. Every key is optional; command line options and environment variables win.
+# port = 8460
+# https_port = 8461    # default: port + 1
+# fps = 60
+# bitrate = "8M"
+# max_size = 0         # longest side of the video (0 = native)
+# linger = 30          # seconds before stopping once the last page is closed
+# public_url = ""      # env PHONE_REMOTE_URL
+# allow_host = ""      # env PHONE_REMOTE_HOSTS
+# hub_origin = ""      # env HUB_ORIGIN
+# tailscale = false    # `install --enable` also publishes the page with `tailscale serve`
+"""
+DEFAULTS = {"port": 8460, "https_port": None, "fps": 60, "bitrate": "8M", "max_size": 0, "linger": 30,
+            "public_url": "", "allow_host": "", "hub_origin": "", "tailscale": False}
+ENVIRONMENT = {"public_url": "PHONE_REMOTE_URL", "allow_host": "PHONE_REMOTE_HOSTS", "hub_origin": "HUB_ORIGIN"}
+UNIT = "phone-remote.service"
+MARK = "# written by `phone-remote install`, sha256="
+
+
+def config_path():
+    return os.environ.get("PHONE_REMOTE_CONFIG") or os.path.join(CONFIG_DIR, "config.toml")
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    path = config_path()
+    if os.path.exists(path):
+        try:
+            import tomllib
+            with open(path, "rb") as f:
+                user = tomllib.load(f)
+        except (ImportError, ValueError, OSError) as error:
+            raise SystemExit(f"phone-remote: cannot read {path}: {error}") from error
+        if set(user) - set(cfg):
+            raise SystemExit(f"phone-remote: unknown keys in {path}: {', '.join(sorted(set(user) - set(cfg)))}")
+        cfg.update(user)
+    return cfg
+
+
+def settings(args):
+    """Command line, then environment, then config.toml, then default; stored back into `args`."""
+    cfg = load_config()
+    for key, default in cfg.items():
+        value = getattr(args, key, None)
+        if value is None:
+            value = os.environ.get(ENVIRONMENT.get(key, "")) or default
+        setattr(args, key, value)
+    args.bitrate = bitrate(str(args.bitrate))
+    args.https_port = int(args.https_port or args.port + 1)
+    return args
+
+
+def unit_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "systemd", "user", UNIT)
+
+
+def untouched(path):
+    """True for a unit written by `install` and not edited since."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as f:
+        first, rest = f.readline(), f.read()
+    return first.startswith(MARK) and first.strip()[len(MARK):] == hashlib.sha256(rest.encode()).hexdigest()
+
+
+def systemctl(*arguments):
+    """`systemctl --user`, or None without a systemctl or a user manager."""
+    if not shutil.which("systemctl"):
+        return None
+    done = subprocess.run(["systemctl", "--user", *arguments], capture_output=True, text=True)
+    return None if "Failed to connect to" in done.stderr else done
+
+
 def install(args):
-    unit = os.path.expanduser("~/.config/systemd/user/phone-remote.service")
-    os.makedirs(os.path.dirname(unit), exist_ok=True)
-    script = os.path.abspath(__file__)
+    path = config_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    try:
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(CONFIG_TEMPLATE)
+        print(f"config written: {path}")
+    except FileExistsError:
+        print(f"config kept: {path}")
+    unit = unit_path()
+    keep = "".join(f'Environment="{v}={os.path.abspath(os.environ[v])}"\n'
+                   for v in ("PHONE_REMOTE_HOME", "PHONE_REMOTE_CONFIG") if os.environ.get(v))
     public = f' --public-url "{args.public_url}"' if args.public_url else ""
-    with open(unit, "w") as f:
-        f.write(f"""[Unit]
+    port = f" --port {args.port}"
+    text = f"""[Unit]
 Description=Phone Remote (remote control of Android phones from the browser)
 After=network-online.target
 
 [Service]
-ExecStart={sys.executable} "{script}" --port {args.port}{public}
+{keep}ExecStart={sys.executable} "{os.path.abspath(__file__)}"{port}{public}
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=default.target
-""")
-    subprocess.run(["systemctl", "--user", "daemon-reload"])
-    subprocess.run(["systemctl", "--user", "enable", "phone-remote.service"])
-    subprocess.run(["systemctl", "--user", "restart", "phone-remote.service"])
-    if not shutil.which("tailscale"):
+"""
+    if os.path.lexists(unit) and not untouched(unit):
+        print(f"unit kept (edited or not written by phone-remote): {unit}")
+    else:
+        os.makedirs(os.path.dirname(unit), exist_ok=True)
+        with open(unit, "w", encoding="utf-8") as f:
+            f.write(MARK + hashlib.sha256(text.encode()).hexdigest() + "\n" + text)
+        print(f"unit written: {unit}")
+    if systemctl("daemon-reload") is None:
+        print("No systemd user manager here: nothing was scheduled. Run: phone-remote serve")
+        return 1 if args.enable else 0
+    if not args.enable:
+        print("Not enabled. To start it: phone-remote install --enable")
+        return 0
+    for verb in ("enable", "restart"):
+        done = systemctl(verb, UNIT)
+        if done is None or done.returncode != 0:
+            print(f"{verb} failed: {done.stderr.strip() if done else 'no answer'}", file=sys.stderr)
+            return 1
+    if not (args.tailscale and shutil.which("tailscale")):
         print(f"Service installed and started. Open: http://127.0.0.1:{args.port}")
-        return
+        return 0
     # short address http://<machine>:PORT (redirects to HTTPS) plus the HTTPS page on PORT+1
     subprocess.run(["tailscale", "serve", f"--https={args.port}", "off"], capture_output=True)
     subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(args.port), f"tcp://127.0.0.1:{args.port}"])
     subprocess.run(["tailscale", "serve", "--bg", f"--https={args.https_port}",
                     f"http://127.0.0.1:{args.port}"])
     print(f"Service installed and started. Open: http://{socket.gethostname()}:{args.port}")
+    return 0
+
+
+def uninstall(args):
+    unit = unit_path()
+    if untouched(unit):
+        systemctl("disable", "--now", UNIT)
+        os.unlink(unit)
+        systemctl("daemon-reload")
+        print(f"unit removed: {unit}")
+    elif os.path.lexists(unit):
+        print(f"unit kept (edited or not written by phone-remote): {unit}")
+    if args.purge and os.path.exists(config_path()):
+        os.unlink(config_path())
+        print(f"config removed: {config_path()}")
+    print("phones.json is kept. A `tailscale serve` set up by install stays: remove it with `tailscale serve`.")
+    return 0
+
+
+def doctor(args):
+    results = [("ok" if sys.version_info >= (3, 11) else "failure", "python",
+                f"{sys.version_info.major}.{sys.version_info.minor}")]
+    results.append(("ok", "websockets", "installed") if serve else
+                   ("failure", "websockets", "not installed for this Python: pip install websockets"))
+    try:
+        load_config()
+        results.append(("ok", "config", config_path() if os.path.exists(config_path()) else "defaults (no file)"))
+    except SystemExit as error:
+        results.append(("failure", "config", str(error)))
+    for tool, missing in (("adb", "needed to reach a phone"), ("tailscale", "optional, for other machines")):
+        found = shutil.which(tool)
+        results.append(("ok" if found else "warning", tool, found or f"not found: {missing}"))
+    if args.json:
+        print(json.dumps([{"status": s, "name": n, "detail": d} for s, n, d in results]))
+    else:
+        for state, name, detail in results:
+            print(f"[{state}] {name}: {detail}")
+    return 1 if any(s == "failure" for s, _, _ in results) else 0
 
 
 def status(args):
+    if args.json:
+        active, enabled = systemctl("is-active", UNIT), systemctl("is-enabled", UNIT)
+        print(json.dumps({"tool": "phone-remote", "config": config_path(), "units": [
+            {"unit": UNIT, "enabled": enabled.stdout.strip() if enabled else "unknown",
+             "active": active.stdout.strip() if active else "unknown"}]}))
+        return
+    print(f"config: {config_path()}")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/status", timeout=5) as r:
             print(json.dumps(json.loads(r.read()), indent=2, ensure_ascii=False))
@@ -1331,34 +1484,58 @@ def bitrate(s):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Remote control of Android phones from the browser.")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "install", "status", "pair"])
+    ap = argparse.ArgumentParser(prog="phone-remote",
+                                 description="Remote control of Android phones from the browser.")
+    ap.add_argument("command", nargs="?", default="run",
+                    choices=["run", "serve", "install", "uninstall", "doctor", "config", "status", "pair"],
+                    help="serve (or run, the default) the page; install/uninstall the user service; doctor, config, "
+                         "status; pair a phone")
     ap.add_argument("code", nargs="?", default=None, help="pairing code (pair command)")
     ap.add_argument("--device", default=None, help="adb serial number (default: the first phone)")
     ap.add_argument("--wifi", default=None,
                     help="adb network address(es), e.g. 192.0.2.34 (default: known phones)")
-    ap.add_argument("--port", type=int, default=8460)
-    ap.add_argument("--fps", type=int, default=60, help="maximum frames per second")
-    ap.add_argument("--bitrate", type=bitrate, default=bitrate("8M"), help="video bitrate (e.g. 4M, 8M)")
-    ap.add_argument("--max-size", type=int, default=0, help="longest side of the video (0 = native)")
-    ap.add_argument("--linger", type=int, default=30,
-                    help="seconds before stopping the session once the last page is closed")
-    ap.add_argument("--https-port", type=int, default=None,
-                    help="HTTPS port on the tailnet (default: --port + 1)")
-    ap.add_argument("--public-url", default=os.environ.get("PHONE_REMOTE_URL"),
-                    help="HTTPS address of a reverse proxy in front of the server (env PHONE_REMOTE_URL)")
-    ap.add_argument("--allow-host", default=os.environ.get("PHONE_REMOTE_HOSTS"),
-                    help="other host names the page is served under, comma separated (env PHONE_REMOTE_HOSTS)")
+    ap.add_argument("--port", type=int, help="local port (default 8460)")
+    ap.add_argument("--fps", type=int, help="maximum frames per second (default 60)")
+    ap.add_argument("--bitrate", help="video bitrate, e.g. 4M (default 8M)")
+    ap.add_argument("--max-size", type=int, help="longest side of the video (default 0 = native)")
+    ap.add_argument("--linger", type=int, help="seconds before stopping once the last page is closed (default 30)")
+    ap.add_argument("--https-port", type=int, help="HTTPS port on the tailnet (default: --port + 1)")
+    ap.add_argument("--public-url", help="HTTPS address of a reverse proxy in front of the server (env PHONE_REMOTE_URL)")
+    ap.add_argument("--allow-host", help="other host names the page is served under, comma separated "
+                                         "(env PHONE_REMOTE_HOSTS)")
+    ap.add_argument("--hub-origin", help="origins of dashboards allowed to frame the page (env HUB_ORIGIN)")
+    ap.add_argument("--enable", action="store_true", help="install: also enable and start the service")
+    ap.add_argument("--tailscale", action="store_true", default=None,
+                    help="install --enable: also publish the page on your tailnet with `tailscale serve`")
+    ap.add_argument("--purge", action="store_true", help="uninstall: also delete config.toml")
+    ap.add_argument("--json", action="store_true", help="doctor, status: machine readable")
+    ap.add_argument("--path", action="store_true", help="config: print the file's path only")
     args = ap.parse_args()
-    args.https_port = args.https_port or args.port + 1
-    if args.command == "install":
-        install(args)
+    if args.command == "doctor":
+        return doctor(args)
+    if args.command == "config" and args.path:
+        print(config_path())
+        return 0
+    if args.command == "uninstall":
+        return uninstall(args)
+    try:
+        settings(args)
+    except SystemExit as error:
+        print(error, file=sys.stderr)
+        return 2
+    if args.command == "config":
+        print(json.dumps({key: getattr(args, key) for key in DEFAULTS}, indent=2))
+    elif args.command == "install":
+        return install(args)
     elif args.command == "pair":
         pair(args)
     elif args.command == "status":
         status(args)
     else:
+        if serve is None:
+            raise SystemExit("phone-remote: the websockets package is missing: pip install websockets")
         run_server(args)
+    return 0
 
 
 ICON_PNG = {
@@ -2197,4 +2374,4 @@ if (!window.isSecureContext) {
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

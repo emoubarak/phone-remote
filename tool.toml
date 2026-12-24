@@ -1,0 +1,6 @@
+name = "phone-remote"
+summary = "Control your Android phones from a web browser."
+command = "phone-remote"
+skill = "skills/phone-remote"
+approvals = false
+engine = false
