@@ -15,20 +15,6 @@ One Python file runs the server and contains the page. It pushes the [scrcpy](ht
 - Installable as a web app
 - Optional: embeddable in a dashboard of yours that sets its theme (`HUB_ORIGIN`)
 
-## Scope
-
-- Owns: showing and controlling your Android phones in a web page.
-- Does not: stream audio, control iPhones, authenticate users, or expose itself beyond 127.0.0.1 on its own.
-- Works with Tailscale if installed: `install` sets up `tailscale serve`. Without it, use the page locally or put your own authenticated HTTPS proxy in front.
-- Works inside a dashboard frame when `HUB_ORIGIN` is set.
-
-## Data sources
-
-External pages checked 2026-12-24.
-
-- Screen, input, clipboard and keypad layout: your phone, through [adb](https://developer.android.com/tools/adb) and the [scrcpy](https://github.com/Genymobile/scrcpy) server.
-- The scrcpy server itself: downloaded from its GitHub releases on first connection. No other external data.
-
 ## Requirements
 
 - Linux, Python 3 with `websockets` (tested with Python 3.14 and websockets 17.4)
@@ -64,6 +50,21 @@ Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size
 - The server rejects unknown `Host` names and cross-origin WebSockets.
 - adb TCP mode (port 5555) stays on until the phone restarts. Devices on the same network can try to connect; Android still asks to authorise unknown keys.
 - The scrcpy server is downloaded over HTTPS without a checksum.
+
+## Scope
+
+- Owns: showing and controlling your Android phones in a web page.
+- Does not: stream audio, control iPhones, or authenticate users. The server listens on 127.0.0.1 only; `install` publishes it on your tailnet when Tailscale is installed.
+- Works with Tailscale if installed: `install` sets up `tailscale serve`, and phones on your tailnet are found with `tailscale status`. Without it, use the page locally or put your own authenticated HTTPS proxy in front.
+- Works inside a dashboard frame when `HUB_ORIGIN` is set.
+
+## Data sources
+
+External pages checked 2026-12-24.
+
+- Screen, input, clipboard and keypad layout: your phone, through [adb](https://developer.android.com/tools/adb) and the [scrcpy](https://github.com/Genymobile/scrcpy) server.
+- Phones on your tailnet (optional): `tailscale status` on this computer.
+- The scrcpy server itself: downloaded from its GitHub releases on first connection. No other external data.
 
 ## Tests
 
