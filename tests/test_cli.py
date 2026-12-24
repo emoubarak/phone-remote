@@ -62,6 +62,15 @@ class Cli(unittest.TestCase):
         shown = json.loads(self.run_tool("config", "--port", "7000", PHONE_REMOTE_HOSTS="env.example").stdout)
         self.assertEqual((shown["port"], shown["allow_host"]), (7000, "env.example"))
 
+    def test_the_unit_does_not_freeze_the_file_settings(self):
+        self.run_tool("install")
+        self.config.write_text('port = 9000\npublic_url = "https://file.example"\n')
+        self.run_tool("install")
+        self.assertNotIn("--port", self.unit.read_text())
+        self.assertNotIn("--public-url", self.unit.read_text())
+        self.run_tool("install", "--port", "7000")
+        self.assertIn("--port 7000", self.unit.read_text())
+
     def test_json_outputs_and_bad_config(self):
         self.assertIn("name", json.loads(self.run_tool("doctor", "--json").stdout)[0])
         self.assertEqual(json.loads(self.run_tool("status", "--json").stdout)["tool"], "phone-remote")

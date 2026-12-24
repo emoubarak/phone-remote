@@ -1380,8 +1380,8 @@ def install(args):
     unit = unit_path()
     keep = "".join(f'Environment="{v}={os.path.abspath(os.environ[v])}"\n'
                    for v in ("PHONE_REMOTE_HOME", "PHONE_REMOTE_CONFIG") if os.environ.get(v))
-    public = f' --public-url "{args.public_url}"' if args.public_url else ""
-    port = f" --port {args.port}"
+    public = f' --public-url "{args.unit_url}"' if args.unit_url else ""
+    port = f" --port {args.unit_port}" if args.unit_port else ""
     text = f"""[Unit]
 Description=Phone Remote (remote control of Android phones from the browser)
 After=network-online.target
@@ -1518,6 +1518,8 @@ def main():
         return 0
     if args.command == "uninstall":
         return uninstall(args)
+    # what was asked on the command line (or PHONE_REMOTE_URL): only that goes into the unit, the rest stays in config.toml
+    args.unit_port, args.unit_url = args.port, args.public_url or os.environ.get("PHONE_REMOTE_URL")
     try:
         settings(args)
     except SystemExit as error:
