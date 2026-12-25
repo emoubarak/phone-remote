@@ -84,6 +84,10 @@ Other options: `--device`, `--wifi`, `--port`, `--fps`, `--bitrate`, `--max-size
 - adb TCP mode (port 5555) stays on until the phone restarts. Devices on the same network can try to connect; Android still asks to authorise unknown keys.
 - The scrcpy server is downloaded over HTTPS without a checksum.
 
+### Keep wireless debugging on
+
+Android turns wireless debugging off after a reboot or a Wi-Fi change. [`watchdog/`](watchdog/README.md) is a small optional Android app that turns it back on, for a phone dedicated to automation.
+
 ## Scope
 
 - Owns: showing and controlling your Android phones in a web page.

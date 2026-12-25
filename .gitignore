@@ -4,3 +4,6 @@ __pycache__/
 
 # your settings and data, never committed to this repository
 /instance/
+
+# watchdog/build.sh output
+/watchdog/build/
