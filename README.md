@@ -1,8 +1,40 @@
 # phone-remote
 
-Control your Android phones from a web browser, for people who want to reach a phone plugged into (or on the network of) another computer.
+<p align="center"><img src="docs/banner.svg" alt="phone-remote: your Android phone, in a browser tab" width="100%"></p>
 
-One Python file runs the server and contains the page. It pushes the [scrcpy](https://github.com/Genymobile/scrcpy) server to the phone with adb, forwards the H.264 stream over a WebSocket, and the browser decodes it with WebCodecs.
+**Use an Android phone plugged into another computer, or on its network, from your browser.**
+
+- **Touch and type.** Taps, multi-touch, your keyboard, and the clipboard in both directions.
+- **Unlock it too.** Android shows the PIN screen as black in a capture; the page draws the keypad back on top.
+- **Little to set up.** One Python file, `websockets` and `adb`; the scrcpy server is fetched and pushed to the phone for you.
+
+It runs [scrcpy](https://github.com/Genymobile/scrcpy)'s server on the phone, forwards the H.264 stream over a
+WebSocket, and the browser decodes it with WebCodecs.
+
+## Install
+
+```sh
+git clone https://github.com/emoubarak/phone-remote && cd phone-remote
+pip install websockets            # or: uv sync
+ln -s "$PWD/phone-remote" ~/.local/bin/phone-remote
+phone-remote doctor
+```
+
+<p align="center"><img src="docs/doctor.svg" alt="Output of phone-remote doctor: python, websockets, config, adb and tailscale all ok" width="90%"></p>
+
+```sh
+phone-remote install --enable     # user service on http://127.0.0.1:8460
+```
+
+`phone-remote install` alone writes the config and the unit and starts nothing. With `--tailscale` (or `tailscale = true` in the config), `install --enable` also runs `tailscale serve` on ports 8460 and 8461. `phone-remote uninstall` removes the unit it wrote.
+
+## Requirements
+
+- Linux, Python 3.11 or later with `websockets` (tested with Python 3.14 and websockets 17.4)
+- `adb` (package `android-tools` or `adb`)
+- An Android phone with USB debugging or wireless debugging (Android 11+) enabled
+- A browser with `VideoDecoder` (WebCodecs)
+- Optional: Tailscale, to reach the page and the phones from other machines
 
 ## Features
 
@@ -14,25 +46,6 @@ One Python file runs the server and contains the page. It pushes the [scrcpy](ht
 - Reconnects on its own; re-enables adb over TCP port 5555 when wireless debugging comes back after a phone restart
 - Installable as a web app
 - Optional: embeddable in a dashboard of yours that sets its theme (`HUB_ORIGIN`)
-
-## Requirements
-
-- Linux, Python 3 with `websockets` (tested with Python 3.14 and websockets 17.4)
-- `adb` (package `android-tools` or `adb`)
-- An Android phone with USB debugging or wireless debugging (Android 11+) enabled
-- A browser with `VideoDecoder` (WebCodecs)
-- Optional: Tailscale, to reach the page and the phones from other machines
-
-## Install
-
-```sh
-pip install websockets            # or: uv sync
-ln -s "$PWD/phone-remote" ~/.local/bin/phone-remote
-phone-remote doctor
-phone-remote install --enable     # user service on http://127.0.0.1:8460
-```
-
-`phone-remote install` alone writes the config and the unit and starts nothing. With `--tailscale` (or `tailscale = true` in the config), `install --enable` also runs `tailscale serve` on ports 8460 and 8461. `phone-remote uninstall` removes the unit it wrote.
 
 ## Use
 
