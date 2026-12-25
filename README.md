@@ -1,6 +1,6 @@
 # phone-remote
 
-<p align="center"><img src="docs/banner.svg" alt="phone-remote: your Android phone, in a browser tab" width="100%"></p>
+<p align="center"><img src="docs/banner.svg" alt="phone-remote: your Android phone, in a browser tab" width="640"></p>
 
 **Use an Android phone plugged into another computer, or on its network, from your browser.**
 
@@ -15,12 +15,20 @@ WebSocket, and the browser decodes it with WebCodecs.
 
 ```sh
 git clone https://github.com/emoubarak/phone-remote && cd phone-remote
-pip install websockets            # or: uv sync
+uv sync                           # or: python3 -m venv .venv && .venv/bin/pip install websockets
+mkdir -p ~/.local/bin
 ln -s "$PWD/phone-remote" ~/.local/bin/phone-remote
 phone-remote doctor
 ```
 
-<p align="center"><img src="docs/doctor.svg" alt="Output of phone-remote doctor: python, websockets, config, adb and tailscale all ok" width="90%"></p>
+```text
+$ phone-remote doctor
+[ok] python: 3.14
+[ok] websockets: installed
+[ok] config: defaults (no file)
+[ok] adb: /usr/bin/adb
+[ok] tailscale: /usr/bin/tailscale
+```
 
 ```sh
 phone-remote install --enable     # user service on http://127.0.0.1:8460
