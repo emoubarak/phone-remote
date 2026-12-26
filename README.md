@@ -1,15 +1,27 @@
+<div align="center">
+
 # phone-remote
 
-<p align="center"><img src="docs/banner.svg" alt="phone-remote: your Android phone, in a browser tab" width="640"></p>
+**Control any Android phone directly from a browser tab: `scrcpy` over ADB, H.264 decoded in-browser via WebCodecs, touch, keyboard, and clipboard.**
 
-**Use an Android phone plugged into another computer, or on its network, from your browser.**
+[![License: MIT](https://img.shields.io/badge/license-MIT-3a9bff)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3a9bff)
+![WebCodecs](https://img.shields.io/badge/video-H.264%20WebCodecs-30d158)
 
-- **Touch and type.** Taps, multi-touch, your keyboard, and the clipboard in both directions.
-- **Unlock it too.** Android shows the PIN screen as black in a capture; the page draws the keypad back on top.
-- **Little to set up.** One Python file, `websockets` and `adb`; the scrcpy server is fetched and pushed to the phone for you.
+<p>
+  <a href="#install">Quick Start</a> ·
+  <a href="#requirements">Requirements</a>
+</p>
 
-It runs [scrcpy](https://github.com/Genymobile/scrcpy)'s server on the phone, forwards the H.264 stream over a
-WebSocket, and the browser decodes it with WebCodecs.
+</div>
+
+---
+
+- **Full touch, keyboard & clipboard:** taps, multi-touch, desktop keyboard, and two-way clipboard sync over a single WebSocket.
+- **PIN unlock overlay:** Android blanks the PIN screen on capture; `phone-remote` renders an interactive keypad overlay so you can still unlock remotely.
+- **Minimal setup:** one Python file, `websockets`, and `adb`. The `scrcpy` server binary is fetched and pushed automatically.
+
+Runs [scrcpy](https://github.com/Genymobile/scrcpy)'s server on the phone, relays H.264 over WebSocket, and decodes natively in the browser with WebCodecs.
 
 ## Install
 
