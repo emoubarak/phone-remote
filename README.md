@@ -26,7 +26,7 @@ Runs [scrcpy](https://github.com/Genymobile/scrcpy)'s server on the phone, relay
 ## Install
 
 ```sh
-git clone https://github.com/emoubarak/phone-remote && cd phone-remote
+git clone https://github.com/mahdidaemon/phone-remote && cd phone-remote
 uv sync                           # or: python3 -m venv .venv && .venv/bin/pip install websockets
 mkdir -p ~/.local/bin
 ln -s "$PWD/phone-remote" ~/.local/bin/phone-remote
