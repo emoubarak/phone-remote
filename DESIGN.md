@@ -2,24 +2,25 @@
 name: phone-remote
 mode: operate
 colors:
-  bg-canvas: { light: "#f5f5f6", dark: "#141414" }
-  bg-surface: { light: "#ffffff", dark: "#1a1a1a" }
-  bg-recessed: { light: "#f1f1f3", dark: "#181818" }
-  bg-control: { light: "rgba(20,20,20,0.06)", dark: "rgba(255,255,255,0.07)" }
-  border-hairline: { light: "rgba(20,20,20,0.075)", dark: "rgba(255,255,255,0.065)" }
-  border-strong: { light: "rgba(20,20,20,0.13)", dark: "rgba(255,255,255,0.11)" }
-  text-primary: { light: "#1c1c1e", dark: "#f2f2f2" }
-  text-secondary: { light: "#5f5f64", dark: "#a3a3a7" }
-  text-faint: { light: "#6c6c71", dark: "#8c8c91" }
-  action-primary: { light: "#1a1a1a", dark: "#f0f0f0" }
-  action-primary-ink: { light: "#ffffff", dark: "#141414" }
-  accent: { light: "#0062cc", dark: "#2f8fff" }
-  ok: { light: "#17703c", dark: "#4cc38a" }
-  warn: { light: "#9a4d00", dark: "#e8a13d" }
-  danger: { light: "#bf2a23", dark: "#ff6b63" }
+  bg-rail: { light: "#f5f5f5", dark: "#050505" }
+  bg-canvas: { light: "#fcfcfc", dark: "#09090b" }
+  bg-surface: { light: "#f1f1f2", dark: "#121215" }
+  bg-recessed: { light: "#f2f2f4", dark: "#0e0e11" }
+  bg-control: { light: "rgba(9,9,11,0.06)", dark: "#1b1b1f" }
+  border-hairline: { light: "rgba(9,9,11,0.08)", dark: "rgba(255,255,255,0.08)" }
+  border-strong: { light: "rgba(9,9,11,0.15)", dark: "rgba(255,255,255,0.15)" }
+  text-primary: { light: "#09090b", dark: "#fafafa" }
+  text-secondary: { light: "#52525b", dark: "#a1a1aa" }
+  text-faint: { light: "#63636e", dark: "#82828c" }
+  action-primary: { light: "#09090b", dark: "#fafafa" }
+  action-primary-ink: { light: "#fafafa", dark: "#09090b" }
+  focus: { light: "rgba(9,9,11,0.35)", dark: "rgba(250,250,250,0.35)" }
+  ok: { light: "#15803d", dark: "#22c55e" }
+  warn: { light: "#b45309", dark: "#f59e0b" }
+  danger: { light: "#dc2626", dark: "#ef4444" }
 typography:
-  body: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
-  mono: "ui-monospace, 'SF Mono', Menlo, monospace"
+  body: "'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif"
+  mono: "'Geist Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace"
   weights: [400, 500, 600]
   scale: "title 17/600, dialog title 18/600, body 14/400, control 13/500, meta 12/400-500"
 spacing: [4, 8, 12, 16, 20, 24]
@@ -38,14 +39,14 @@ icons: "inline Lucide SVG sprite · 1.6px stroke · 16px · currentColor"
 A quiet control room around a live phone: neutral chrome recedes so the real screen, the redrawn PIN keypad and the one state pill carry all the color.
 
 ## Chrome vs Moments
-- **Chrome (95%)**: one neutral ramp per theme (light canvas `#f5f5f6`, surface `#ffffff`; dark canvas `#141414`, surface `#1a1a1a`), hairlines 6.5-13 % opacity, zero shadow on dark controls, primary action solid neutral.
+- **Chrome (95%)**: Harness Design System v2.1 ("Monochrome Precision", Grok Bot style) — light canvas `#fcfcfc`, surface `#f1f1f2`; dark canvas `#09090b`, surface `#121215`, hairlines 8-15 % opacity, zero decorative blue, zero shadow on dark controls, primary action solid neutral (`#fafafa` / `#09090b` dark, `#09090b` / `#fafafa` light).
 - **Moment signature**: the live phone mirror with its dark bezel and the keypad overlay; clipboard and state pills only use ok/warn/danger for real state.
 
 ## Token Intent (when to use / never)
-- `action-primary`: one solid action per surface (Pair, Retry, Pair a phone). Secondary actions stay outlined or ghost.
-- `accent`: links, focus ring, active control or open keyboard, selected picker option. Never a wash on cards or the page.
+- `action-primary`: one solid neutral action per surface (Pair, Retry, Pair a phone). Secondary actions stay outlined or ghost.
+- `focus`: monochrome neutral focus ring and active control indicator (zero decorative blue).
 - `ok` / `warn` / `danger`: real live state only (connected, connecting/offline, error), as dot plus quiet tinted pill or text.
-- `mono`: never on regular labels; only paths or tokens if they appear.
+- `mono`: `Geist Mono` (`tabular-nums`) for FPS counters, pairing codes, addresses and technical values; never on regular labels.
 
 ## Controls & Components
 - Buttons: 32 px desktop, 44 px touch, radius 8, weight 500. Phone picker is one theme-matched listbox popover (`.pick` + `#phoneMenu`) replacing the native select; arrows, Home/End, Enter/Space, Escape, Tab.

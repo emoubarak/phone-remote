@@ -42,8 +42,9 @@ class UiPage(unittest.TestCase):
         self.assertNotIn(" · ", re.sub(r"<script>.*?</script>", "", body, flags=re.S))
 
     def test_tokens_cover_light_and_dark_neutral_ramp(self):
-        for token in ("--bg:#f5f5f6", "--bg:#141414", "--surface:#ffffff", "--surface:#1a1a1a",
-                      "--bezel:#2c2c2e", "--phone-sh:none", "--action:#f0f0f0", "--action-ink:#141414"):
+        for token in ("--bg:#fcfcfc", "--bg:#09090b", "--surface:#f1f1f2", "--surface:#121215",
+                      "--bezel:#1b1b1f", "--phone-sh:none", "--action:#fafafa", "--action-ink:#09090b",
+                      'font-family:"Geist"', 'font-family:"Geist Mono"'):
             self.assertIn(token, self.css, token)
         # theme set by an embedding dashboard
         self.assertIn(":root[data-theme=dark]", self.css)
